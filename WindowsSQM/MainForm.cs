@@ -204,22 +204,15 @@ public sealed class MainForm : Form
     {
         if (!_engine.IsRunning) return;
         var (d, u) = _engine.GetStats();
+        var nl = Environment.NewLine;
         _txtStats.Text =
-            $"DOWNLOAD (Inbound Shaper)
-" +
-            $"  Rate: {d.CurrentKbps} kbps | Active Flows: {d.ActiveFlows}
-" +
-            $"  Pkts: {d.PacketsForwarded} | CoDel Drops: {d.CodelDrops} | Tail: {d.TailDrops}
-" +
-            $"  Avg Queue Delay: {d.AvgSojournMs:F2} ms
-
-" +
-            $"UPLOAD (Outbound Shaper)
-" +
-            $"  Rate: {u.CurrentKbps} kbps | Active Flows: {u.ActiveFlows}
-" +
-            $"  Pkts: {u.PacketsForwarded} | CoDel Drops: {u.CodelDrops} | Tail: {u.TailDrops}
-" +
+            $"DOWNLOAD (Inbound Shaper){nl}" +
+            $"  Rate: {d.CurrentKbps} kbps | Active Flows: {d.ActiveFlows}{nl}" +
+            $"  Pkts: {d.PacketsForwarded} | CoDel Drops: {d.CodelDrops} | Tail: {d.TailDrops}{nl}" +
+            $"  Avg Queue Delay: {d.AvgSojournMs:F2} ms{nl}{nl}" +
+            $"UPLOAD (Outbound Shaper){nl}" +
+            $"  Rate: {u.CurrentKbps} kbps | Active Flows: {u.ActiveFlows}{nl}" +
+            $"  Pkts: {u.PacketsForwarded} | CoDel Drops: {u.CodelDrops} | Tail: {u.TailDrops}{nl}" +
             $"  Avg Queue Delay: {u.AvgSojournMs:F2} ms";
     }
 
