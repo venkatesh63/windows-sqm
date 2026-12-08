@@ -1,0 +1,46 @@
+name: Build Windows 11 SQM EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download Official WinDivert 2.2.2 (Signed Driver)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+          Invoke-WebRequest -Uri $url -OutFile "WinDivert.zip"
+          Expand-Archive -Path "WinDivert.zip" -DestinationPath "windivert_tmp" -Force
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          $dll = Get-ChildItem -Path "windivert_tmp" -Recurse -Filter "WinDivert.dll" | Where-Object { $_.DirectoryName -match "x64" } | Select-Object -First 1
+          $sys = Get-ChildItem -Path "windivert_tmp" -Recurse -Filter "WinDivert64.sys" | Where-Object { $_.DirectoryName -match "x64" } | Select-Object -First 1
+          Copy-Item $dll.FullName -Destination "dist/WinDivert.dll" -Force
+          Copy-Item $sys.FullName -Destination "dist/WinDivert64.sys" -Force
+
+      - name: Publish Standalone WindowsSQM.exe (win-x64)
+        shell: pwsh
+        run: |
+          $csproj = Get-ChildItem -Recurse -Filter "WindowsSQM.csproj" | Select-Object -First 1
+          if (-not $csproj) { throw "WindowsSQM.csproj not found in repository!" }
+          dotnet publish $csproj.FullName -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
+
+      - name: Upload WindowsSQM Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WindowsSQM-Win11-x64
+          path: |
+            dist/WindowsSQM.exe
+            dist/WinDivert.dll
+            dist/WinDivert64.sys
+          if-no-files-found: error
