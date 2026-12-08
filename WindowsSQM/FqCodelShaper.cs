@@ -10,11 +10,11 @@ public enum ShaperMode
 
 public sealed class SqmConfig
 {
-    public int DownloadKbps { get; set; } = 150000;
-    public int UploadKbps { get; set; } = 150000;
+    public int DownloadKbps { get; set; } = 185000;
+    public int UploadKbps { get; set; } = 185000;
     public int OverheadBytes { get; set; } = 0;
-    public int TargetMs { get; set; } = 3;
-    public int IntervalMs { get; set; } = 50;
+    public int TargetMs { get; set; } = 5;
+    public int IntervalMs { get; set; } = 100;
     public ShaperMode Mode { get; set; } = ShaperMode.FqCodel;
 }
 
@@ -35,10 +35,10 @@ internal sealed class QueuedPacket
 }
 
 /// <summary>
-/// High-precision Windows FQ-CoDel / CAKE-style scheduler:
+/// High-throughput Windows FQ-CoDel / CAKE-style scheduler:
 /// - 5-tuple flow isolation (IPv4 & IPv6) with DRR and sparse-flow priority
-/// - RFC 8289 CoDel AQM drops on both TCP and UDP (native Windows TCP stack handles congestion)
-/// - Tight 2-packet token-bucket burst with sub-millisecond Stopwatch pacing
+/// - RFC 8289 CoDel AQM drops on TCP and UDP
+/// - Bandwidth-scaled token-bucket burst (64 KB min for Windows LSO jumbo packets)
 /// </summary>
 internal sealed class FqCodelShaper
 {
@@ -49,8 +49,8 @@ internal sealed class FqCodelShaper
     private readonly long _targetTicks;
     private readonly long _intervalTicks;
     private readonly int _overheadBytes;
-    private readonly int _quantum = 1514;
-    private readonly int _maxTotalPackets = 1024;
+    private readonly int _quantum = 3028;
+    private readonly int _maxTotalPackets = 2048;
 
     private readonly double _bytesPerTick;
     private readonly double _maxBurstBytes;
@@ -94,7 +94,9 @@ internal sealed class FqCodelShaper
 
         double bytesPerSec = Math.Max(64, bandwidthKbps) * 1000.0 / 8.0;
         _bytesPerTick = bytesPerSec / Stopwatch.Frequency;
-        _maxBurstBytes = _quantum * 2.0; // Tight 2-packet burst for A+ latency
+
+        // Scale burst to 4 ms of line rate (min 64 KB) so 1 ms Windows sleeps and LSO packets never choke throughput
+        _maxBurstBytes = Math.Max(65536.0, bytesPerSec * 0.004);
         _tokensBytes = _maxBurstBytes;
 
         long now = Stopwatch.GetTimestamp();
