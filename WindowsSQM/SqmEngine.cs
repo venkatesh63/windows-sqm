@@ -149,7 +149,6 @@ internal sealed class SqmEngine : IDisposable
                 int ihl = (pkt[0] & 0x0F) * 4;
                 int proto = pkt[9];
                 h = h * 31 + proto;
-                // Src IP + Dst IP (8 bytes at offset 12)
                 for (int i = 12; i < 20; i++) h = h * 31 + pkt[i];
                 if ((proto == 6 || proto == 17) && len >= ihl + 4)
                 {

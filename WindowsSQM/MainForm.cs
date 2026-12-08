@@ -26,7 +26,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "Windows 11 SQM / AQM (FQ-CoDel & CAKE-style)";
+        Text = "Windows 11 SQM / AQM v1.1 (FQ-CoDel & CAKE-style)";
         ClientSize = new Size(520, 560);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -39,27 +39,25 @@ public sealed class MainForm : Form
 
         var lblTitle = new Label
         {
-            Text = "Windows 11 SQM / AQM",
+            Text = "Windows 11 SQM / AQM v1.1",
             Font = new Font("Segoe UI Semibold", 15f),
             AutoSize = true,
             Location = new Point(18, 14)
         };
         var lblSub = new Label
         {
-            Text = "Direct kernel-level WinDivert shaping (No VPN) — DRR Fair Queuing + RFC 8289 CoDel",
+            Text = "Direct WinDivert shaping (No VPN) — 64 KB LSO-safe burst + RFC 8289 CoDel",
             ForeColor = Color.Silver,
             AutoSize = true,
             Location = new Point(20, 44)
         };
 
-        // Bandwidth inputs
         var lblDown = MakeLabel("Download (kbps):", 20, 82);
         _numDown = MakeNumeric(20, 104, 225, 100, 2_000_000, cfg.DownloadKbps);
 
         var lblUp = MakeLabel("Upload (kbps):", 265, 82);
         _numUp = MakeNumeric(265, 104, 230, 100, 2_000_000, cfg.UploadKbps);
 
-        // Mode selector
         var lblMode = MakeLabel("Queue Discipline Mode:", 20, 146);
         _rbFqCodel = new RadioButton
         {
@@ -76,7 +74,6 @@ public sealed class MainForm : Form
             Location = new Point(24, 196)
         };
 
-        // Tuning row
         var lblOh = MakeLabel("Overhead (bytes):", 20, 234);
         _numOverhead = MakeNumeric(20, 256, 145, 0, 256, cfg.OverheadBytes);
 
@@ -86,7 +83,6 @@ public sealed class MainForm : Form
         var lblInt = MakeLabel("Interval (ms):", 350, 234);
         _numInterval = MakeNumeric(350, 256, 145, 10, 500, cfg.IntervalMs);
 
-        // Start / Stop buttons
         _btnStart = new Button
         {
             Text = "Start SQM",

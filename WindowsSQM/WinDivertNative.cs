@@ -14,7 +14,6 @@ internal struct WinDivertAddress
     [FieldOffset(12)]
     public uint Reserved2;
 
-    // Bit 17 = Outbound, Bit 18 = Loopback, Bit 20 = IPv6
     public readonly bool Outbound => (Flags & (1u << 17)) != 0;
     public readonly bool Loopback => (Flags & (1u << 18)) != 0;
     public readonly bool IPv6 => (Flags & (1u << 20)) != 0;

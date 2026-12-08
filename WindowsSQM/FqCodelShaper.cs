@@ -34,12 +34,6 @@ internal sealed class QueuedPacket
     public required long EnqueueTimestamp { get; init; }
 }
 
-/// <summary>
-/// High-throughput Windows FQ-CoDel / CAKE-style scheduler:
-/// - 5-tuple flow isolation (IPv4 & IPv6) with DRR and sparse-flow priority
-/// - RFC 8289 CoDel AQM drops on TCP and UDP
-/// - Bandwidth-scaled token-bucket burst (64 KB min for Windows LSO jumbo packets)
-/// </summary>
 internal sealed class FqCodelShaper
 {
     private readonly object _lock = new();
@@ -65,7 +59,6 @@ internal sealed class FqCodelShaper
         public bool IsNew = true;
         public bool Active;
 
-        // CoDel state (RFC 8289)
         public long FirstAboveTick;
         public long DropNextTick;
         public int Count;
@@ -95,7 +88,7 @@ internal sealed class FqCodelShaper
         double bytesPerSec = Math.Max(64, bandwidthKbps) * 1000.0 / 8.0;
         _bytesPerTick = bytesPerSec / Stopwatch.Frequency;
 
-        // Scale burst to 4 ms of line rate (min 64 KB) so 1 ms Windows sleeps and LSO packets never choke throughput
+        // Scale burst to 4 ms of line rate (min 64 KB) for 200 Mbps + Windows LSO jumbo packets
         _maxBurstBytes = Math.Max(65536.0, bytesPerSec * 0.004);
         _tokensBytes = _maxBurstBytes;
 
