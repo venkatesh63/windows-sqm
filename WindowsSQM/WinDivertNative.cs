@@ -23,10 +23,6 @@ internal enum WinDivertParam : uint
     QueueSize = 2
 }
 
-/// <summary>
-/// Exact 80-byte ABI-compatible WinDivert 2.2 WINDIVERT_ADDRESS layout.
-/// All 80 bytes are explicitly mapped so struct copies preserve all union bytes safely.
-/// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 80)]
 internal struct WinDivertAddress
 {
@@ -53,8 +49,6 @@ internal struct WinDivertAddress
 internal static class WinDivertNative
 {
     public static readonly IntPtr InvalidHandleValue = new(-1);
-
-    // Recalculate IPv4 header checksum only (skip ICMP/ICMPv6/TCP/UDP payload checksums)
     public const ulong HelperNoPayloadChecksums = 2UL | 4UL | 8UL | 16UL;
 
     [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true, CharSet = CharSet.Ansi)]

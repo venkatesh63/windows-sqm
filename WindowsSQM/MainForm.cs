@@ -25,11 +25,9 @@ internal sealed class MainForm : Form
     private readonly NotifyIcon _trayIcon;
     private readonly string _settingsPath;
 
-    // Header controls
     private readonly Label _statusBadge;
     private readonly Button _toggleBtn;
 
-    // Telemetry labels
     private readonly Label _lblDlSpeed;
     private readonly Label _lblDlSub;
     private readonly Label _lblUlSpeed;
@@ -39,10 +37,8 @@ internal sealed class MainForm : Form
     private readonly Label _lblCongestion;
     private readonly Label _lblCongestionSub;
 
-    // Live graph
     private readonly TelemetryGraphPanel _graph;
 
-    // Settings controls
     private readonly NumericUpDown _numDlMbps;
     private readonly NumericUpDown _numUlMbps;
     private readonly NumericUpDown _numTargetMs;
@@ -53,6 +49,8 @@ internal sealed class MainForm : Form
     private readonly Button _btnApplyLive;
     private readonly Label _lblFooter;
 
+    private double _peakDlMbps;
+    private double _peakUlMbps;
     private bool _reallyExiting;
 
     public MainForm()
@@ -74,7 +72,6 @@ internal sealed class MainForm : Form
         Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
         DoubleBuffered = true;
 
-        // --- Header ---
         var lblTitle = new Label
         {
             Text = "WindowsSQM",
@@ -109,18 +106,16 @@ internal sealed class MainForm : Form
 
         Controls.AddRange(new Control[] { lblTitle, lblSubtitle, _statusBadge, _toggleBtn });
 
-        // --- Telemetry Metric Cards (4 columns) ---
         int cardY = 82;
         int cardW = 194;
         int cardH = 88;
         int gap = 14;
 
-        (_lblDlSpeed, _lblDlSub) = AddMetricCard("DOWNLOAD", "0.0 Mbps", "Queue: 0 pkts", AccentGreen, 22, cardY, cardW, cardH);
-        (_lblUlSpeed, _lblUlSub) = AddMetricCard("UPLOAD", "0.0 Mbps", "Queue: 0 pkts", AccentBlue, 22 + (cardW + gap), cardY, cardW, cardH);
+        (_lblDlSpeed, _lblDlSub) = AddMetricCard("DOWNLOAD", "0.0 Mbps", "Peak: 0.0 | Q: 0", AccentGreen, 22, cardY, cardW, cardH);
+        (_lblUlSpeed, _lblUlSub) = AddMetricCard("UPLOAD", "0.0 Mbps", "Peak: 0.0 | Q: 0", AccentBlue, 22 + (cardW + gap), cardY, cardW, cardH);
         (_lblLatency, _lblLatencySub) = AddMetricCard("QUEUE SOJOURN", "0.0 ms", "DL 0.0 ms | UL 0.0 ms", AccentAmber, 22 + (cardW + gap) * 2, cardY, cardW, cardH);
         (_lblCongestion, _lblCongestionSub) = AddMetricCard("CONGESTION", "0 drops", "ECN: 0 | Flows: 0", AccentRed, 22 + (cardW + gap) * 3, cardY, cardW, cardH);
 
-        // --- Real-Time Smooth Graph Card ---
         var graphCard = new DarkCardPanel
         {
             Location = new Point(22, 184),
@@ -135,7 +130,6 @@ internal sealed class MainForm : Form
         graphCard.Controls.Add(_graph);
         Controls.Add(graphCard);
 
-        // --- Configuration Card ---
         var cfgCard = new DarkCardPanel
         {
             Location = new Point(22, 376),
@@ -154,7 +148,6 @@ internal sealed class MainForm : Form
         };
         cfgCard.Controls.Add(lblCfgHeader);
 
-        // Row 1: Numeric Inputs
         _numDlMbps = CreateNumericField(cfgCard, "Download Limit (Mbps)", 90m, 0.5m, 10000m, 1, 16, 42, 172);
         _numUlMbps = CreateNumericField(cfgCard, "Upload Limit (Mbps)", 45m, 0.5m, 10000m, 1, 204, 42, 172);
         _numTargetMs = CreateNumericField(cfgCard, "CoDel Target (ms)", 5.0m, 1.0m, 30.0m, 1, 392, 42, 150);
@@ -186,13 +179,11 @@ internal sealed class MainForm : Form
         _cmbOverhead.SelectedIndex = 0;
         cfgCard.Controls.AddRange(new Control[] { lblOh, _cmbOverhead });
 
-        // Row 2: Options Checkboxes
         _chkEcn = CreateCheckBox("ECN Marking (RFC 3168)", true, new Point(18, 108));
         _chkBypassLan = CreateCheckBox("Bypass Local LAN Traffic", true, new Point(220, 108));
         _chkMinToTray = CreateCheckBox("Minimize to System Tray", true, new Point(428, 108));
         cfgCard.Controls.AddRange(new Control[] { _chkEcn, _chkBypassLan, _chkMinToTray });
 
-        // Row 3: Presets + Apply Live
         var lblPresets = new Label
         {
             Text = "Presets:",
@@ -217,7 +208,6 @@ internal sealed class MainForm : Form
 
         cfgCard.Controls.AddRange(new Control[] { lblPresets, btnGaming, btnBalanced, btnCalls, _btnApplyLive });
 
-        // --- Footer Status Bar ---
         _lblFooter = new Label
         {
             Location = new Point(24, 588),
@@ -227,7 +217,6 @@ internal sealed class MainForm : Form
         };
         Controls.Add(_lblFooter);
 
-        // --- System Tray ---
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Show Window", null, (_, _) => RestoreFromTray());
         trayMenu.Items.Add("Start / Stop SQM", null, (_, _) => ToggleSqm());
@@ -243,7 +232,6 @@ internal sealed class MainForm : Form
         };
         _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
 
-        // --- Lightweight 250ms Lock-Free UI Timer ---
         _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _uiTimer.Tick += (_, _) => RefreshTelemetry();
         _uiTimer.Start();
@@ -371,6 +359,8 @@ internal sealed class MainForm : Form
         }
         else
         {
+            _peakDlMbps = 0;
+            _peakUlMbps = 0;
             if (_engine.Start(BuildConfig(), out string error))
             {
                 SetUiState(true, $"Active — FQ-CoDel shaping at {_numDlMbps.Value:F1} Mbps down / {_numUlMbps.Value:F1} Mbps up.");
@@ -421,11 +411,14 @@ internal sealed class MainForm : Form
     {
         SqmTelemetry t = _engine.SampleTelemetry();
 
+        if (t.DownloadMbps > _peakDlMbps) _peakDlMbps = t.DownloadMbps;
+        if (t.UploadMbps > _peakUlMbps) _peakUlMbps = t.UploadMbps;
+
         _lblDlSpeed.Text = $"{t.DownloadMbps:F1} Mbps";
-        _lblDlSub.Text = $"Queue: {t.DownloadQueueDepth} pkts";
+        _lblDlSub.Text = $"Peak: {_peakDlMbps:F1} | Q: {t.DownloadQueueDepth}";
 
         _lblUlSpeed.Text = $"{t.UploadMbps:F1} Mbps";
-        _lblUlSub.Text = $"Queue: {t.UploadQueueDepth} pkts";
+        _lblUlSub.Text = $"Peak: {_peakUlMbps:F1} | Q: {t.UploadQueueDepth}";
 
         double maxSojourn = Math.Max(t.DownloadSojournMs, t.UploadSojournMs);
         _lblLatency.Text = $"{maxSojourn:F1} ms";
@@ -517,7 +510,7 @@ internal sealed class MainForm : Form
 
             File.WriteAllText(_settingsPath, JsonSerializer.Serialize(data));
         }
-        catch { /* Non-fatal if disk is read-only */ }
+        catch { }
     }
 
     private void LoadSettings()
@@ -537,7 +530,7 @@ internal sealed class MainForm : Form
             _chkBypassLan.Checked = data.BypassLan;
             _chkMinToTray.Checked = data.MinimizeToTray;
         }
-        catch { /* Fallback to defaults */ }
+        catch { }
     }
 
     private sealed record SavedSettings(
@@ -568,7 +561,7 @@ internal sealed class DarkCardPanel : Panel
 
 internal sealed class TelemetryGraphPanel : Panel
 {
-    private const int Capacity = 120; // 30 seconds at 250 ms/tick
+    private const int Capacity = 120;
     private readonly double[] _dlHistory = new double[Capacity];
     private readonly double[] _ulHistory = new double[Capacity];
     private int _writeIndex;

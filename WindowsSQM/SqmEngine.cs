@@ -47,7 +47,6 @@ internal sealed class SqmEngine : IDisposable
     private bool _timerPeriodSet;
     private long _lanBypassedPackets;
 
-    // Throughput delta tracking
     private long _prevDlBytes;
     private long _prevUlBytes;
     private long _prevSampleTicks;
@@ -127,10 +126,9 @@ internal sealed class SqmEngine : IDisposable
                 return false;
             }
 
-            // Generous kernel buffer so FQ-CoDel makes the drop decisions instead of kernel tail-drop
-            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueLength, 8192);
+            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueLength, 16384);
             WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueTime, 2000);
-            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueSize, 16_777_216);
+            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueSize, 33_554_432);
 
             _handle = handle;
             _bypassLan = config.BypassLanTraffic;
@@ -196,11 +194,10 @@ internal sealed class SqmEngine : IDisposable
 
             IsRunning = false;
 
-            try { _cts?.Cancel(); } catch { /* ignore */ }
+            try { _cts?.Cancel(); } catch { }
 
             if (_handle != WinDivertNative.InvalidHandleValue && _handle != IntPtr.Zero)
             {
-                // Unblock WinDivertRecv cleanly before closing
                 WinDivertNative.WinDivertShutdown(_handle, WinDivertShutdownMode.Both);
             }
 
@@ -245,7 +242,7 @@ internal sealed class SqmEngine : IDisposable
             {
                 if (ct.IsCancellationRequested) break;
                 int err = Marshal.GetLastWin32Error();
-                if (err == 995 || err == 6 || err == 232) // Aborted / Closed / Shutdown
+                if (err == 995 || err == 6 || err == 232)
                     break;
                 continue;
             }
@@ -289,16 +286,16 @@ internal sealed class SqmEngine : IDisposable
             || (a == 172 && c >= 16 && c <= 31)
             || (a == 192 && c == 168)
             || (a == 169 && c == 254)
-            || a >= 224; // Multicast & Broadcast
+            || a >= 224;
     }
 
     private static bool IsLocalIpv6(byte[] b, int o)
     {
         byte b0 = b[o];
         byte b1 = b[o + 1];
-        return (b0 == 0xFE && (b1 & 0xC0) == 0x80) // fe80::/10 link-local
-            || (b0 & 0xFE) == 0xFC                 // fc00::/7 ULA
-            || b0 == 0xFF;                         // ff00::/8 multicast
+        return (b0 == 0xFE && (b1 & 0xC0) == 0x80)
+            || (b0 & 0xFE) == 0xFC
+            || b0 == 0xFF;
     }
 
     public SqmTelemetry SampleTelemetry()

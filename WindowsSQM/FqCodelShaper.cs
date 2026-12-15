@@ -31,7 +31,6 @@ internal sealed class FlowBucket
     public int Deficit;
     public FlowListState State;
 
-    // RFC 8289 CoDel state
     public bool Dropping;
     public uint DropCount;
     public long FirstAboveTimeTicks;
@@ -70,16 +69,17 @@ internal sealed class FqCodelShaper : IDisposable
 {
     private const int BucketCount = 1024;
     private const int BucketMask = BucketCount - 1;
-    private const int QuantumBytes = 1514;
     private const int MtuBytes = 1514;
-    private const int MaxGlobalPackets = 1024;
-    private const int MaxNodePool = 2048;
+    private const int MaxJumboFrameBytes = 65536;
+    private const int MaxGlobalPackets = 4096;
+    private const int MaxGlobalBytes = 4 * 1024 * 1024; // 4 MB safety cap
+    private const int MaxNodePool = 4096;
 
     private readonly object _queueLock = new();
     private readonly FlowBucket[] _buckets = new FlowBucket[BucketCount];
     private readonly LinkedList<int> _newFlows = new();
     private readonly LinkedList<int> _oldFlows = new();
-    private readonly Stack<QueuedPacket> _nodePool = new(512);
+    private readonly Stack<QueuedPacket> _nodePool = new(1024);
     private readonly ManualResetEventSlim _packetAvailable = new(false);
     private readonly uint _hashSeed = (uint)Random.Shared.Next();
 
@@ -88,6 +88,7 @@ internal sealed class FqCodelShaper : IDisposable
     private long _targetTicks;
     private long _intervalTicks;
     private int _overheadBytes;
+    private int _quantumBytes;
     private bool _ecnEnabled;
 
     // Token bucket state (only accessed by dequeue thread)
@@ -96,6 +97,7 @@ internal sealed class FqCodelShaper : IDisposable
 
     // Telemetry counters (lock-free reads from UI)
     private int _totalPackets;
+    private int _totalBytes;
     private int _activeFlowCount;
     private long _bytesSent;
     private long _packetsSent;
@@ -120,17 +122,22 @@ internal sealed class FqCodelShaper : IDisposable
         double clampedInterval = Math.Clamp(intervalMs, 20.0, 500.0);
         int clampedOverhead = Math.Clamp(overheadBytes, 0, 128);
 
+        // Scale DRR quantum gracefully for high-speed links with Windows LSO/RSC frames
+        int quantum = clampedMbps >= 100.0 ? 4542 : MtuBytes;
+
         Volatile.Write(ref _rateBytesPerSec, clampedMbps * 125_000.0);
         Interlocked.Exchange(ref _targetTicks, (long)(clampedTarget * Stopwatch.Frequency / 1000.0));
         Interlocked.Exchange(ref _intervalTicks, (long)(clampedInterval * Stopwatch.Frequency / 1000.0));
         Volatile.Write(ref _overheadBytes, clampedOverhead);
+        Volatile.Write(ref _quantumBytes, quantum);
         Volatile.Write(ref _ecnEnabled, ecnEnabled);
     }
 
     private double GetMaxBurstBytes()
     {
         double rate = Volatile.Read(ref _rateBytesPerSec);
-        return Math.Max(MtuBytes * 2.0, rate * 0.002); // ~2 ms burst cap
+        // Accommodate at least one 64 KB Windows RSC/LSO coalesced frame without stalling
+        return Math.Max(MaxJumboFrameBytes, rate * 0.004);
     }
 
     public void Enqueue(byte[] sourceBuffer, int length, ref WinDivertAddress addr)
@@ -142,6 +149,7 @@ internal sealed class FqCodelShaper : IDisposable
         Buffer.BlockCopy(sourceBuffer, 0, rented, 0, length);
 
         long now = Stopwatch.GetTimestamp();
+        int quantum = Volatile.Read(ref _quantumBytes);
         bool signal = false;
 
         lock (_queueLock)
@@ -156,18 +164,20 @@ internal sealed class FqCodelShaper : IDisposable
             FlowBucket bucket = _buckets[bucketIdx];
             bucket.Enqueue(node);
             _totalPackets++;
+            _totalBytes += length;
 
             if (bucket.State == FlowListState.Inactive)
             {
                 bucket.State = FlowListState.New;
-                bucket.Deficit = QuantumBytes;
+                bucket.Deficit = quantum;
                 _newFlows.AddLast(bucketIdx);
                 _activeFlowCount++;
             }
 
-            if (_totalPackets > MaxGlobalPackets)
+            while (_totalPackets > MaxGlobalPackets || _totalBytes > MaxGlobalBytes)
             {
-                DropFromFattestFlowLocked();
+                if (!DropFromFattestFlowLocked())
+                    break;
             }
 
             if (_totalPackets == 1)
@@ -202,7 +212,6 @@ internal sealed class FqCodelShaper : IDisposable
                 }
             }
 
-            // Replenish token bucket
             long now = Stopwatch.GetTimestamp();
             double rate = Volatile.Read(ref _rateBytesPerSec);
             double elapsedSec = (now - _lastTokenTicks) / (double)Stopwatch.Frequency;
@@ -210,19 +219,18 @@ internal sealed class FqCodelShaper : IDisposable
 
             if (elapsedSec > 0)
             {
-                double maxBurst = Math.Max(MtuBytes * 2.0, rate * 0.002);
+                double maxBurst = Math.Max(MaxJumboFrameBytes, rate * 0.004);
                 _tokens = Math.Min(maxBurst, _tokens + elapsedSec * rate);
             }
 
-            // Deficit pacing: wait only when tokens are negative
             if (_tokens < 0)
             {
                 double waitMs = (-_tokens / rate) * 1000.0;
-                if (waitMs > 2.2)
+                if (waitMs > 3.5)
                 {
-                    Thread.Sleep((int)Math.Min(waitMs - 1.0, 15.0));
+                    Thread.Sleep((int)Math.Min(waitMs - 1.5, 15.0));
                 }
-                else if (waitMs > 0.04)
+                else if (waitMs > 0.05)
                 {
                     Thread.SpinWait(64);
                 }
@@ -237,7 +245,9 @@ internal sealed class FqCodelShaper : IDisposable
             if (pkt is null)
                 continue;
 
-            int wireBytes = pkt.Length + Volatile.Read(ref _overheadBytes);
+            // Account overhead per ~1500B segment so coalesced RSC/LSO frames get accurate wire byte pacing
+            int segmentCount = Math.Max(1, (pkt.Length + 1459) / 1460);
+            int wireBytes = pkt.Length + (segmentCount * Volatile.Read(ref _overheadBytes));
             _tokens -= wireBytes;
 
             if (!ct.IsCancellationRequested)
@@ -260,6 +270,7 @@ internal sealed class FqCodelShaper : IDisposable
         long targetTicks = Interlocked.Read(ref _targetTicks);
         long intervalTicks = Interlocked.Read(ref _intervalTicks);
         bool ecnEnabled = Volatile.Read(ref _ecnEnabled);
+        int quantum = Volatile.Read(ref _quantumBytes);
 
         lock (_queueLock)
         {
@@ -275,7 +286,7 @@ internal sealed class FqCodelShaper : IDisposable
 
                 if (flow.Deficit <= 0)
                 {
-                    flow.Deficit += QuantumBytes;
+                    flow.Deficit += quantum;
                     activeList.RemoveFirst();
                     activeList.AddLast(firstNode);
                     continue;
@@ -428,9 +439,9 @@ internal sealed class FqCodelShaper : IDisposable
         {
             if (len < 20 || (buf[0] >> 4) != 4) return false;
             int ecn = buf[1] & 0x03;
-            if (ecn is 1 or 2) // ECT(1) or ECT(0)
+            if (ecn is 1 or 2)
             {
-                buf[1] = (byte)(buf[1] | 0x03); // Set CE
+                buf[1] = (byte)(buf[1] | 0x03);
                 WinDivertNative.WinDivertHelperCalcChecksums(buf, (uint)len, ref pkt.Address, WinDivertNative.HelperNoPayloadChecksums);
                 return true;
             }
@@ -442,7 +453,7 @@ internal sealed class FqCodelShaper : IDisposable
             int ecn = (buf[1] >> 4) & 0x03;
             if (ecn is 1 or 2)
             {
-                buf[1] = (byte)(buf[1] | 0x30); // Set CE in IPv6 Traffic Class
+                buf[1] = (byte)(buf[1] | 0x30);
                 return true;
             }
             return false;
@@ -453,11 +464,14 @@ internal sealed class FqCodelShaper : IDisposable
     {
         QueuedPacket? pkt = flow.Dequeue();
         if (pkt is not null)
+        {
             _totalPackets--;
+            _totalBytes -= pkt.Length;
+        }
         return pkt;
     }
 
-    private void DropFromFattestFlowLocked()
+    private bool DropFromFattestFlowLocked()
     {
         int fattestIdx = -1;
         int maxBytes = -1;
@@ -476,8 +490,12 @@ internal sealed class FqCodelShaper : IDisposable
         {
             QueuedPacket? victim = PopFromFlowLocked(_buckets[fattestIdx]);
             if (victim is not null)
+            {
                 DropPacketLocked(victim);
+                return true;
+            }
         }
+        return false;
     }
 
     private void DropPacketLocked(QueuedPacket pkt)
@@ -529,6 +547,7 @@ internal sealed class FqCodelShaper : IDisposable
             _newFlows.Clear();
             _oldFlows.Clear();
             _totalPackets = 0;
+            _totalBytes = 0;
             _activeFlowCount = 0;
         }
     }
@@ -542,19 +561,19 @@ internal sealed class FqCodelShaper : IDisposable
             int ihl = (buf[0] & 0x0F) * 4;
             byte proto = buf[9];
             h = Mix(h, proto);
-            h = Mix4(h, buf, 12); // Src IP
-            h = Mix4(h, buf, 16); // Dst IP
+            h = Mix4(h, buf, 12);
+            h = Mix4(h, buf, 16);
             if ((proto == 6 || proto == 17) && ihl >= 20 && len >= ihl + 4)
-                h = Mix4(h, buf, ihl); // SrcPort + DstPort
+                h = Mix4(h, buf, ihl);
         }
         else if (isIpv6 && len >= 40 && (buf[0] >> 4) == 6)
         {
             byte proto = buf[6];
             h = Mix(h, proto);
             for (int off = 8; off < 40; off += 4)
-                h = Mix4(h, buf, off); // Src + Dst IPv6
+                h = Mix4(h, buf, off);
             if ((proto == 6 || proto == 17) && len >= 44)
-                h = Mix4(h, buf, 40); // SrcPort + DstPort
+                h = Mix4(h, buf, 40);
         }
 
         h ^= h >> 16;
