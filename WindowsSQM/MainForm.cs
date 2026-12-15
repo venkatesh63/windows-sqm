@@ -1,264 +1,681 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
 using System.Text.Json;
+using System.Windows.Forms;
 
 namespace WindowsSQM;
 
-public sealed class MainForm : Form
+internal sealed class MainForm : Form
 {
+    private static readonly Color BgWindow = Color.FromArgb(15, 23, 42);
+    private static readonly Color BgCard = Color.FromArgb(30, 41, 59);
+    private static readonly Color BgInput = Color.FromArgb(15, 23, 42);
+    private static readonly Color TextPrimary = Color.FromArgb(248, 250, 252);
+    private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
+    private static readonly Color AccentGreen = Color.FromArgb(16, 185, 129);
+    private static readonly Color AccentBlue = Color.FromArgb(56, 189, 248);
+    private static readonly Color AccentAmber = Color.FromArgb(251, 191, 36);
+    private static readonly Color AccentRed = Color.FromArgb(244, 63, 94);
+
     private readonly SqmEngine _engine = new();
-    private readonly System.Windows.Forms.Timer _statsTimer;
+    private readonly System.Windows.Forms.Timer _uiTimer;
+    private readonly NotifyIcon _trayIcon;
+    private readonly string _settingsPath;
 
-    private readonly NumericUpDown _numDown;
-    private readonly NumericUpDown _numUp;
-    private readonly NumericUpDown _numOverhead;
-    private readonly NumericUpDown _numTarget;
-    private readonly NumericUpDown _numInterval;
-    private readonly RadioButton _rbFqCodel;
-    private readonly RadioButton _rbCake;
-    private readonly Button _btnStart;
-    private readonly Button _btnStop;
-    private readonly Label _lblStatus;
-    private readonly TextBox _txtStats;
+    // Header controls
+    private readonly Label _statusBadge;
+    private readonly Button _toggleBtn;
 
-    private static readonly string ConfigDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "WindowsSQM");
-    private static readonly string ConfigFile = Path.Combine(ConfigDir, "settings.json");
+    // Telemetry labels
+    private readonly Label _lblDlSpeed;
+    private readonly Label _lblDlSub;
+    private readonly Label _lblUlSpeed;
+    private readonly Label _lblUlSub;
+    private readonly Label _lblLatency;
+    private readonly Label _lblLatencySub;
+    private readonly Label _lblCongestion;
+    private readonly Label _lblCongestionSub;
+
+    // Live graph
+    private readonly TelemetryGraphPanel _graph;
+
+    // Settings controls
+    private readonly NumericUpDown _numDlMbps;
+    private readonly NumericUpDown _numUlMbps;
+    private readonly NumericUpDown _numTargetMs;
+    private readonly ComboBox _cmbOverhead;
+    private readonly CheckBox _chkEcn;
+    private readonly CheckBox _chkBypassLan;
+    private readonly CheckBox _chkMinToTray;
+    private readonly Button _btnApplyLive;
+    private readonly Label _lblFooter;
+
+    private bool _reallyExiting;
 
     public MainForm()
     {
-        Text = "Windows 11 SQM / AQM v1.1 (FQ-CoDel & CAKE-style)";
-        ClientSize = new Size(520, 560);
+        _settingsPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "WindowsSQM",
+            "settings.json");
+
+        Text = "WindowsSQM — FQ-CoDel Traffic Shaper";
+        ClientSize = new Size(860, 620);
+        MinimumSize = new Size(860, 620);
+        MaximumSize = new Size(860, 620);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(24, 24, 28);
-        ForeColor = Color.WhiteSmoke;
-        Font = new Font("Segoe UI", 9.5f);
+        BackColor = BgWindow;
+        ForeColor = TextPrimary;
+        Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        DoubleBuffered = true;
 
-        var cfg = LoadConfig();
-
+        // --- Header ---
         var lblTitle = new Label
         {
-            Text = "Windows 11 SQM / AQM v1.1",
-            Font = new Font("Segoe UI Semibold", 15f),
-            AutoSize = true,
-            Location = new Point(18, 14)
+            Text = "WindowsSQM",
+            Font = new Font("Segoe UI Semibold", 17f, FontStyle.Bold),
+            ForeColor = TextPrimary,
+            Location = new Point(22, 16),
+            AutoSize = true
         };
-        var lblSub = new Label
+        var lblSubtitle = new Label
         {
-            Text = "Direct WinDivert shaping (No VPN) — 64 KB LSO-safe burst + RFC 8289 CoDel",
-            ForeColor = Color.Silver,
-            AutoSize = true,
-            Location = new Point(20, 44)
-        };
-
-        var lblDown = MakeLabel("Download (kbps):", 20, 82);
-        _numDown = MakeNumeric(20, 104, 225, 100, 2_000_000, cfg.DownloadKbps);
-
-        var lblUp = MakeLabel("Upload (kbps):", 265, 82);
-        _numUp = MakeNumeric(265, 104, 230, 100, 2_000_000, cfg.UploadKbps);
-
-        var lblMode = MakeLabel("Queue Discipline Mode:", 20, 146);
-        _rbFqCodel = new RadioButton
-        {
-            Text = "FQ-CoDel (DRR + CoDel AQM) — Recommended",
-            Checked = cfg.Mode == ShaperMode.FqCodel,
-            AutoSize = true,
-            Location = new Point(24, 170)
-        };
-        _rbCake = new RadioButton
-        {
-            Text = "CAKE-style (Flow Isolate + Overhead)",
-            Checked = cfg.Mode == ShaperMode.CakeStyle,
-            AutoSize = true,
-            Location = new Point(24, 196)
+            Text = "Zero-Lag FQ-CoDel + Token Bucket Bufferbloat Control",
+            Font = new Font("Segoe UI", 9f),
+            ForeColor = TextMuted,
+            Location = new Point(24, 48),
+            AutoSize = true
         };
 
-        var lblOh = MakeLabel("Overhead (bytes):", 20, 234);
-        _numOverhead = MakeNumeric(20, 256, 145, 0, 256, cfg.OverheadBytes);
-
-        var lblTarget = MakeLabel("Target (ms):", 185, 234);
-        _numTarget = MakeNumeric(185, 256, 145, 1, 50, cfg.TargetMs);
-
-        var lblInt = MakeLabel("Interval (ms):", 350, 234);
-        _numInterval = MakeNumeric(350, 256, 145, 10, 500, cfg.IntervalMs);
-
-        _btnStart = new Button
+        _statusBadge = new Label
         {
-            Text = "Start SQM",
-            Location = new Point(20, 302),
-            Size = new Size(225, 38),
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(30, 136, 229),
-            ForeColor = Color.White,
-            Font = new Font("Segoe UI Semibold", 10f)
-        };
-        _btnStart.FlatAppearance.BorderSize = 0;
-        _btnStart.Click += OnStartClicked;
-
-        _btnStop = new Button
-        {
-            Text = "Stop",
-            Location = new Point(265, 302),
-            Size = new Size(230, 38),
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(55, 55, 65),
-            ForeColor = Color.White,
-            Enabled = false,
-            Font = new Font("Segoe UI Semibold", 10f)
-        };
-        _btnStop.FlatAppearance.BorderSize = 0;
-        _btnStop.Click += OnStopClicked;
-
-        _lblStatus = new Label
-        {
-            Text = "Status: Stopped",
-            ForeColor = Color.LightSkyBlue,
-            AutoSize = true,
-            Location = new Point(20, 352)
+            Text = "●  STOPPED",
+            Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold),
+            ForeColor = TextMuted,
+            BackColor = BgCard,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Size = new Size(118, 34),
+            Location = new Point(566, 22)
         };
 
-        _txtStats = new TextBox
-        {
-            Multiline = true,
-            ReadOnly = true,
-            Location = new Point(20, 380),
-            Size = new Size(475, 160),
-            BackColor = Color.FromArgb(16, 16, 20),
-            ForeColor = Color.FromArgb(180, 240, 190),
-            BorderStyle = BorderStyle.FixedSingle,
-            Font = new Font("Consolas", 9.5f),
-            Text = "Press 'Start SQM' to begin shaping traffic."
-        };
+        _toggleBtn = CreateStyledButton("Start SQM", AccentGreen, new Point(696, 20), new Size(142, 38));
+        _toggleBtn.Font = new Font("Segoe UI Semibold", 10f, FontStyle.Bold);
+        _toggleBtn.Click += (_, _) => ToggleSqm();
 
-        Controls.AddRange(new Control[]
+        Controls.AddRange(new Control[] { lblTitle, lblSubtitle, _statusBadge, _toggleBtn });
+
+        // --- Telemetry Metric Cards (4 columns) ---
+        int cardY = 82;
+        int cardW = 194;
+        int cardH = 88;
+        int gap = 14;
+
+        (_lblDlSpeed, _lblDlSub) = AddMetricCard("DOWNLOAD", "0.0 Mbps", "Queue: 0 pkts", AccentGreen, 22, cardY, cardW, cardH);
+        (_lblUlSpeed, _lblUlSub) = AddMetricCard("UPLOAD", "0.0 Mbps", "Queue: 0 pkts", AccentBlue, 22 + (cardW + gap), cardY, cardW, cardH);
+        (_lblLatency, _lblLatencySub) = AddMetricCard("QUEUE SOJOURN", "0.0 ms", "DL 0.0 ms | UL 0.0 ms", AccentAmber, 22 + (cardW + gap) * 2, cardY, cardW, cardH);
+        (_lblCongestion, _lblCongestionSub) = AddMetricCard("CONGESTION", "0 drops", "ECN: 0 | Flows: 0", AccentRed, 22 + (cardW + gap) * 3, cardY, cardW, cardH);
+
+        // --- Real-Time Smooth Graph Card ---
+        var graphCard = new DarkCardPanel
         {
-            lblTitle, lblSub,
-            lblDown, _numDown, lblUp, _numUp,
-            lblMode, _rbFqCodel, _rbCake,
-            lblOh, _numOverhead, lblTarget, _numTarget, lblInt, _numInterval,
-            _btnStart, _btnStop, _lblStatus, _txtStats
+            Location = new Point(22, 184),
+            Size = new Size(816, 178),
+            BackColor = BgCard
+        };
+        _graph = new TelemetryGraphPanel
+        {
+            Location = new Point(12, 10),
+            Size = new Size(792, 158)
+        };
+        graphCard.Controls.Add(_graph);
+        Controls.Add(graphCard);
+
+        // --- Configuration Card ---
+        var cfgCard = new DarkCardPanel
+        {
+            Location = new Point(22, 376),
+            Size = new Size(816, 200),
+            BackColor = BgCard
+        };
+        Controls.Add(cfgCard);
+
+        var lblCfgHeader = new Label
+        {
+            Text = "SHAPER CONFIGURATION  (Set to ~90–95% of your real line speed to eliminate bufferbloat)",
+            Font = new Font("Segoe UI Semibold", 8.5f, FontStyle.Bold),
+            ForeColor = TextMuted,
+            Location = new Point(16, 14),
+            AutoSize = true
+        };
+        cfgCard.Controls.Add(lblCfgHeader);
+
+        // Row 1: Numeric Inputs
+        _numDlMbps = CreateNumericField(cfgCard, "Download Limit (Mbps)", 90m, 0.5m, 10000m, 1, 16, 42, 172);
+        _numUlMbps = CreateNumericField(cfgCard, "Upload Limit (Mbps)", 45m, 0.5m, 10000m, 1, 204, 42, 172);
+        _numTargetMs = CreateNumericField(cfgCard, "CoDel Target (ms)", 5.0m, 1.0m, 30.0m, 1, 392, 42, 150);
+
+        var lblOh = new Label
+        {
+            Text = "Link Overhead",
+            Font = new Font("Segoe UI", 8.5f),
+            ForeColor = TextMuted,
+            Location = new Point(558, 42),
+            AutoSize = true
+        };
+        _cmbOverhead = new ComboBox
+        {
+            Location = new Point(558, 62),
+            Size = new Size(240, 28),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = BgInput,
+            ForeColor = TextPrimary,
+            FlatStyle = FlatStyle.Flat
+        };
+        _cmbOverhead.Items.AddRange(new object[]
+        {
+            "18 B — Fiber / Ethernet",
+            "26 B — PPPoE / VDSL",
+            "38 B — DOCSIS Cable",
+            "44 B — ATM / ADSL / VPN"
         });
+        _cmbOverhead.SelectedIndex = 0;
+        cfgCard.Controls.AddRange(new Control[] { lblOh, _cmbOverhead });
 
-        _statsTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _statsTimer.Tick += (_, _) => RefreshStats();
+        // Row 2: Options Checkboxes
+        _chkEcn = CreateCheckBox("ECN Marking (RFC 3168)", true, new Point(18, 108));
+        _chkBypassLan = CreateCheckBox("Bypass Local LAN Traffic", true, new Point(220, 108));
+        _chkMinToTray = CreateCheckBox("Minimize to System Tray", true, new Point(428, 108));
+        cfgCard.Controls.AddRange(new Control[] { _chkEcn, _chkBypassLan, _chkMinToTray });
+
+        // Row 3: Presets + Apply Live
+        var lblPresets = new Label
+        {
+            Text = "Presets:",
+            Font = new Font("Segoe UI Semibold", 9f),
+            ForeColor = TextMuted,
+            Location = new Point(18, 152),
+            AutoSize = true
+        };
+        var btnGaming = CreateStyledButton("Gaming (3ms)", Color.FromArgb(51, 65, 85), new Point(82, 144), new Size(126, 34));
+        btnGaming.Click += (_, _) => ApplyPreset(3.0m, true);
+
+        var btnBalanced = CreateStyledButton("Balanced (5ms)", Color.FromArgb(51, 65, 85), new Point(218, 144), new Size(134, 34));
+        btnBalanced.Click += (_, _) => ApplyPreset(5.0m, true);
+
+        var btnCalls = CreateStyledButton("Calls / Stream (4ms)", Color.FromArgb(51, 65, 85), new Point(362, 144), new Size(154, 34));
+        btnCalls.Click += (_, _) => ApplyPreset(4.0m, true);
+
+        _btnApplyLive = CreateStyledButton("Apply Live", AccentBlue, new Point(658, 144), new Size(140, 34));
+        _btnApplyLive.ForeColor = Color.FromArgb(15, 23, 42);
+        _btnApplyLive.Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold);
+        _btnApplyLive.Click += (_, _) => ApplyLiveSettings();
+
+        cfgCard.Controls.AddRange(new Control[] { lblPresets, btnGaming, btnBalanced, btnCalls, _btnApplyLive });
+
+        // --- Footer Status Bar ---
+        _lblFooter = new Label
+        {
+            Location = new Point(24, 588),
+            Size = new Size(812, 22),
+            Font = new Font("Segoe UI", 8.5f),
+            ForeColor = TextMuted
+        };
+        Controls.Add(_lblFooter);
+
+        // --- System Tray ---
+        var trayMenu = new ContextMenuStrip();
+        trayMenu.Items.Add("Show Window", null, (_, _) => RestoreFromTray());
+        trayMenu.Items.Add("Start / Stop SQM", null, (_, _) => ToggleSqm());
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("Exit", null, (_, _) => { _reallyExiting = true; Close(); });
+
+        _trayIcon = new NotifyIcon
+        {
+            Icon = SystemIcons.Shield,
+            Text = "WindowsSQM (Stopped)",
+            ContextMenuStrip = trayMenu,
+            Visible = true
+        };
+        _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+
+        // --- Lightweight 250ms Lock-Free UI Timer ---
+        _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
+        _uiTimer.Tick += (_, _) => RefreshTelemetry();
+        _uiTimer.Start();
+
+        LoadSettings();
+        UpdateStartupDiagnostics();
     }
 
-    private void OnStartClicked(object? sender, EventArgs e)
+    private (Label primary, Label secondary) AddMetricCard(
+        string title, string value, string sub, Color accent, int x, int y, int w, int h)
     {
-        var cfg = new SqmConfig
+        var card = new DarkCardPanel { Location = new Point(x, y), Size = new Size(w, h), BackColor = BgCard };
+        var bar = new Panel { Location = new Point(0, 0), Size = new Size(w, 3), BackColor = accent };
+        var lblT = new Label
         {
-            DownloadKbps = (int)_numDown.Value,
-            UploadKbps = (int)_numUp.Value,
-            OverheadBytes = (int)_numOverhead.Value,
-            TargetMs = (int)_numTarget.Value,
-            IntervalMs = (int)_numInterval.Value,
-            Mode = _rbFqCodel.Checked ? ShaperMode.FqCodel : ShaperMode.CakeStyle
+            Text = title,
+            Font = new Font("Segoe UI Semibold", 8f, FontStyle.Bold),
+            ForeColor = TextMuted,
+            Location = new Point(14, 12),
+            AutoSize = true
+        };
+        var lblV = new Label
+        {
+            Text = value,
+            Font = new Font("Segoe UI Semibold", 16f, FontStyle.Bold),
+            ForeColor = TextPrimary,
+            Location = new Point(12, 30),
+            Size = new Size(w - 20, 30)
+        };
+        var lblS = new Label
+        {
+            Text = sub,
+            Font = new Font("Segoe UI", 8f),
+            ForeColor = TextMuted,
+            Location = new Point(14, 63),
+            Size = new Size(w - 20, 18)
+        };
+        card.Controls.AddRange(new Control[] { bar, lblT, lblV, lblS });
+        Controls.Add(card);
+        return (lblV, lblS);
+    }
+
+    private NumericUpDown CreateNumericField(
+        Control parent, string label, decimal def, decimal min, decimal max, int decimals, int x, int y, int width)
+    {
+        var lbl = new Label
+        {
+            Text = label,
+            Font = new Font("Segoe UI", 8.5f),
+            ForeColor = TextMuted,
+            Location = new Point(x, y),
+            AutoSize = true
+        };
+        var num = new NumericUpDown
+        {
+            Location = new Point(x, y + 20),
+            Size = new Size(width, 28),
+            Minimum = min,
+            Maximum = max,
+            DecimalPlaces = decimals,
+            Value = def,
+            Increment = decimals > 0 ? 0.5m : 1m,
+            BackColor = BgInput,
+            ForeColor = TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        parent.Controls.AddRange(new Control[] { lbl, num });
+        return num;
+    }
+
+    private CheckBox CreateCheckBox(string text, bool isChecked, Point location) => new()
+    {
+        Text = text,
+        Checked = isChecked,
+        Location = location,
+        AutoSize = true,
+        ForeColor = TextPrimary,
+        Font = new Font("Segoe UI", 9f)
+    };
+
+    private Button CreateStyledButton(string text, Color backColor, Point location, Size size)
+    {
+        var btn = new Button
+        {
+            Text = text,
+            BackColor = backColor,
+            ForeColor = TextPrimary,
+            FlatStyle = FlatStyle.Flat,
+            Location = location,
+            Size = size,
+            Cursor = Cursors.Hand
+        };
+        btn.FlatAppearance.BorderSize = 0;
+        return btn;
+    }
+
+    private SqmConfig BuildConfig()
+    {
+        int overhead = _cmbOverhead.SelectedIndex switch
+        {
+            1 => 26,
+            2 => 38,
+            3 => 44,
+            _ => 18
         };
 
-        SaveConfig(cfg);
+        return new SqmConfig(
+            DownloadMbps: (double)_numDlMbps.Value,
+            UploadMbps: (double)_numUlMbps.Value,
+            TargetMs: (double)_numTargetMs.Value,
+            IntervalMs: 100.0,
+            OverheadBytes: overhead,
+            EcnEnabled: _chkEcn.Checked,
+            BypassLanTraffic: _chkBypassLan.Checked);
+    }
 
-        string res = _engine.Start(cfg);
-        if (res != "OK")
+    private void ToggleSqm()
+    {
+        SaveSettings();
+
+        if (_engine.IsRunning)
         {
-            _lblStatus.Text = $"Error: {res}";
-            _lblStatus.ForeColor = Color.Salmon;
-            MessageBox.Show(res, "Windows SQM Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
+            _engine.Stop();
+            SetUiState(false, "SQM stopped. Traffic is flowing directly without shaping.");
         }
-
-        SetControlsEnabled(false);
-        _lblStatus.Text = $"Status: Active ({cfg.DownloadKbps}k down / {cfg.UploadKbps}k up)";
-        _lblStatus.ForeColor = Color.LightGreen;
-        _statsTimer.Start();
-        RefreshStats();
+        else
+        {
+            if (_engine.Start(BuildConfig(), out string error))
+            {
+                SetUiState(true, $"Active — FQ-CoDel shaping at {_numDlMbps.Value:F1} Mbps down / {_numUlMbps.Value:F1} Mbps up.");
+            }
+            else
+            {
+                SetUiState(false, error);
+                MessageBox.Show(error, "Cannot Start WindowsSQM", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
     }
 
-    private void OnStopClicked(object? sender, EventArgs e)
+    private void ApplyPreset(decimal targetMs, bool ecn)
     {
-        _statsTimer.Stop();
-        _engine.Stop();
-        SetControlsEnabled(true);
-        _lblStatus.Text = "Status: Stopped";
-        _lblStatus.ForeColor = Color.LightSkyBlue;
+        _numTargetMs.Value = targetMs;
+        _chkEcn.Checked = ecn;
+        ApplyLiveSettings();
     }
 
-    private void SetControlsEnabled(bool editable)
+    private void ApplyLiveSettings()
     {
-        _numDown.Enabled = editable;
-        _numUp.Enabled = editable;
-        _numOverhead.Enabled = editable;
-        _numTarget.Enabled = editable;
-        _numInterval.Enabled = editable;
-        _rbFqCodel.Enabled = editable;
-        _rbCake.Enabled = editable;
-        _btnStart.Enabled = editable;
-        _btnStop.Enabled = !editable;
+        SaveSettings();
+        if (_engine.IsRunning)
+        {
+            _engine.UpdateLiveConfig(BuildConfig());
+            _lblFooter.ForeColor = AccentGreen;
+            _lblFooter.Text = $"Live settings updated — {_numDlMbps.Value:F1} Mbps down / {_numUlMbps.Value:F1} Mbps up (Target: {_numTargetMs.Value:F1} ms).";
+        }
+        else
+        {
+            _lblFooter.ForeColor = TextMuted;
+            _lblFooter.Text = "Settings saved. Click Start SQM to begin shaping.";
+        }
     }
 
-    private void RefreshStats()
+    private void SetUiState(bool running, string footerMsg)
     {
-        if (!_engine.IsRunning) return;
-        var (d, u) = _engine.GetStats();
-        var nl = Environment.NewLine;
-        _txtStats.Text =
-            $"DOWNLOAD (Inbound Shaper){nl}" +
-            $"  Rate: {d.CurrentKbps} kbps | Active Flows: {d.ActiveFlows}{nl}" +
-            $"  Pkts: {d.PacketsForwarded} | CoDel Drops: {d.CodelDrops} | Tail: {d.TailDrops}{nl}" +
-            $"  Avg Queue Delay: {d.AvgSojournMs:F2} ms{nl}{nl}" +
-            $"UPLOAD (Outbound Shaper){nl}" +
-            $"  Rate: {u.CurrentKbps} kbps | Active Flows: {u.ActiveFlows}{nl}" +
-            $"  Pkts: {u.PacketsForwarded} | CoDel Drops: {u.CodelDrops} | Tail: {u.TailDrops}{nl}" +
-            $"  Avg Queue Delay: {u.AvgSojournMs:F2} ms";
+        _statusBadge.Text = running ? "●  ACTIVE" : "●  STOPPED";
+        _statusBadge.ForeColor = running ? AccentGreen : TextMuted;
+        _toggleBtn.Text = running ? "Stop SQM" : "Start SQM";
+        _toggleBtn.BackColor = running ? AccentRed : AccentGreen;
+        _trayIcon.Text = running ? "WindowsSQM (Active)" : "WindowsSQM (Stopped)";
+        _lblFooter.ForeColor = running ? AccentGreen : TextMuted;
+        _lblFooter.Text = footerMsg;
+    }
+
+    private void RefreshTelemetry()
+    {
+        SqmTelemetry t = _engine.SampleTelemetry();
+
+        _lblDlSpeed.Text = $"{t.DownloadMbps:F1} Mbps";
+        _lblDlSub.Text = $"Queue: {t.DownloadQueueDepth} pkts";
+
+        _lblUlSpeed.Text = $"{t.UploadMbps:F1} Mbps";
+        _lblUlSub.Text = $"Queue: {t.UploadQueueDepth} pkts";
+
+        double maxSojourn = Math.Max(t.DownloadSojournMs, t.UploadSojournMs);
+        _lblLatency.Text = $"{maxSojourn:F1} ms";
+        _lblLatencySub.Text = $"DL {t.DownloadSojournMs:F1} ms  |  UL {t.UploadSojournMs:F1} ms";
+
+        _lblCongestion.Text = $"{t.TotalDropped:N0} drops";
+        _lblCongestionSub.Text = $"ECN: {t.TotalEcnMarked:N0}  |  Flows: {t.ActiveFlows}";
+
+        if (t.IsRunning)
+        {
+            _graph.PushSample(t.DownloadMbps, t.UploadMbps);
+            _lblFooter.ForeColor = TextMuted;
+            _lblFooter.Text = $"Driver: WinDivert 2.2 (x64)   |   LAN Bypassed: {t.LanBypassedPackets:N0} pkts   |   Live tuning enabled";
+        }
+        else
+        {
+            _graph.PushSample(0, 0);
+        }
+    }
+
+    private void UpdateStartupDiagnostics()
+    {
+        if (!SqmEngine.IsAdministrator())
+        {
+            _lblFooter.ForeColor = AccentAmber;
+            _lblFooter.Text = "Warning: Run as Administrator to enable WinDivert packet shaping.";
+        }
+        else if (!SqmEngine.HasWinDivertFiles(out string missing))
+        {
+            _lblFooter.ForeColor = AccentRed;
+            _lblFooter.Text = missing;
+        }
+        else
+        {
+            _lblFooter.ForeColor = TextMuted;
+            _lblFooter.Text = "Ready — WinDivert x64 driver detected. Configure limits and click Start SQM.";
+        }
+    }
+
+    private void RestoreFromTray()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (WindowState == FormWindowState.Minimized && _chkMinToTray.Checked)
+        {
+            Hide();
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        _statsTimer.Stop();
+        if (!_reallyExiting && _chkMinToTray.Checked && _engine.IsRunning && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+
+        _uiTimer.Stop();
+        _uiTimer.Dispose();
+        SaveSettings();
         _engine.Dispose();
+        _trayIcon.Visible = false;
+        _trayIcon.Dispose();
         base.OnFormClosing(e);
     }
 
-    private static Label MakeLabel(string text, int x, int y) => new()
-    {
-        Text = text,
-        AutoSize = true,
-        Location = new Point(x, y),
-        ForeColor = Color.Gainsboro
-    };
-
-    private static NumericUpDown MakeNumeric(int x, int y, int width, int min, int max, int value) => new()
-    {
-        Location = new Point(x, y),
-        Width = width,
-        Minimum = min,
-        Maximum = max,
-        Value = Math.Clamp(value, min, max),
-        BackColor = Color.FromArgb(36, 36, 44),
-        ForeColor = Color.White
-    };
-
-    private static SqmConfig LoadConfig()
+    private void SaveSettings()
     {
         try
         {
-            if (File.Exists(ConfigFile))
-            {
-                var json = File.ReadAllText(ConfigFile);
-                return JsonSerializer.Deserialize<SqmConfig>(json) ?? new SqmConfig();
-            }
+            string? dir = Path.GetDirectoryName(_settingsPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var data = new SavedSettings(
+                _numDlMbps.Value,
+                _numUlMbps.Value,
+                _numTargetMs.Value,
+                _cmbOverhead.SelectedIndex,
+                _chkEcn.Checked,
+                _chkBypassLan.Checked,
+                _chkMinToTray.Checked);
+
+            File.WriteAllText(_settingsPath, JsonSerializer.Serialize(data));
         }
-        catch { }
-        return new SqmConfig();
+        catch { /* Non-fatal if disk is read-only */ }
     }
 
-    private static void SaveConfig(SqmConfig cfg)
+    private void LoadSettings()
     {
         try
         {
-            Directory.CreateDirectory(ConfigDir);
-            File.WriteAllText(ConfigFile, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
+            if (!File.Exists(_settingsPath)) return;
+            var data = JsonSerializer.Deserialize<SavedSettings>(File.ReadAllText(_settingsPath));
+            if (data is null) return;
+
+            _numDlMbps.Value = Math.Clamp(data.DownloadMbps, _numDlMbps.Minimum, _numDlMbps.Maximum);
+            _numUlMbps.Value = Math.Clamp(data.UploadMbps, _numUlMbps.Minimum, _numUlMbps.Maximum);
+            _numTargetMs.Value = Math.Clamp(data.TargetMs, _numTargetMs.Minimum, _numTargetMs.Maximum);
+            if (data.OverheadIndex >= 0 && data.OverheadIndex < _cmbOverhead.Items.Count)
+                _cmbOverhead.SelectedIndex = data.OverheadIndex;
+            _chkEcn.Checked = data.EcnEnabled;
+            _chkBypassLan.Checked = data.BypassLan;
+            _chkMinToTray.Checked = data.MinimizeToTray;
         }
-        catch { }
+        catch { /* Fallback to defaults */ }
+    }
+
+    private sealed record SavedSettings(
+        decimal DownloadMbps,
+        decimal UploadMbps,
+        decimal TargetMs,
+        int OverheadIndex,
+        bool EcnEnabled,
+        bool BypassLan,
+        bool MinimizeToTray);
+}
+
+internal sealed class DarkCardPanel : Panel
+{
+    private static readonly Pen BorderPen = new(Color.FromArgb(51, 65, 85), 1f);
+
+    public DarkCardPanel()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        e.Graphics.DrawRectangle(BorderPen, 0, 0, Width - 1, Height - 1);
+    }
+}
+
+internal sealed class TelemetryGraphPanel : Panel
+{
+    private const int Capacity = 120; // 30 seconds at 250 ms/tick
+    private readonly double[] _dlHistory = new double[Capacity];
+    private readonly double[] _ulHistory = new double[Capacity];
+    private int _writeIndex;
+
+    private readonly Pen _gridPen = new(Color.FromArgb(45, 58, 78), 1f);
+    private readonly Pen _dlPen = new(Color.FromArgb(16, 185, 129), 2f);
+    private readonly Pen _ulPen = new(Color.FromArgb(56, 189, 248), 2f);
+    private readonly SolidBrush _dlDotBrush = new(Color.FromArgb(16, 185, 129));
+    private readonly SolidBrush _ulDotBrush = new(Color.FromArgb(56, 189, 248));
+    private readonly SolidBrush _dlFill = new(Color.FromArgb(35, 16, 185, 129));
+    private readonly SolidBrush _ulFill = new(Color.FromArgb(30, 56, 189, 248));
+    private readonly SolidBrush _labelBrush = new(Color.FromArgb(148, 163, 184));
+    private readonly Font _legendFont = new("Segoe UI", 8f);
+
+    public TelemetryGraphPanel()
+    {
+        BackColor = Color.FromArgb(19, 28, 46);
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    }
+
+    public void PushSample(double dlMbps, double ulMbps)
+    {
+        _dlHistory[_writeIndex] = dlMbps;
+        _ulHistory[_writeIndex] = ulMbps;
+        _writeIndex = (_writeIndex + 1) % Capacity;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.Clear(BackColor);
+
+        int padLeft = 48;
+        int padRight = 12;
+        int padTop = 24;
+        int padBottom = 10;
+        int plotW = Math.Max(1, Width - padLeft - padRight);
+        int plotH = Math.Max(1, Height - padTop - padBottom);
+
+        double maxVal = 10.0;
+        for (int i = 0; i < Capacity; i++)
+        {
+            if (_dlHistory[i] > maxVal) maxVal = _dlHistory[i];
+            if (_ulHistory[i] > maxVal) maxVal = _ulHistory[i];
+        }
+        double scaleMax = Math.Ceiling(maxVal / 10.0) * 10.0;
+
+        for (int i = 0; i <= 3; i++)
+        {
+            float y = padTop + (plotH * i / 3f);
+            g.DrawLine(_gridPen, padLeft, y, Width - padRight, y);
+            double labelVal = scaleMax * (3 - i) / 3.0;
+            g.DrawString($"{labelVal:F0}M", _legendFont, _labelBrush, 6, y - 7);
+        }
+
+        g.FillRectangle(_dlDotBrush, padLeft, 6, 10, 10);
+        g.DrawString("Download (Mbps)", _legendFont, _labelBrush, padLeft + 15, 4);
+        g.FillRectangle(_ulDotBrush, padLeft + 128, 6, 10, 10);
+        g.DrawString("Upload (Mbps)", _legendFont, _labelBrush, padLeft + 143, 4);
+        g.DrawString("30s Rolling Window", _legendFont, _labelBrush, Width - 118, 4);
+
+        DrawSeries(g, _dlHistory, _dlPen, _dlFill, scaleMax, padLeft, padTop, plotW, plotH);
+        DrawSeries(g, _ulHistory, _ulPen, _ulFill, scaleMax, padLeft, padTop, plotW, plotH);
+    }
+
+    private void DrawSeries(
+        Graphics g, double[] data, Pen linePen, Brush fillBrush, double scaleMax,
+        int padLeft, int padTop, int plotW, int plotH)
+    {
+        var pts = new PointF[Capacity];
+        float stepX = plotW / (float)(Capacity - 1);
+        float baseY = padTop + plotH;
+
+        for (int i = 0; i < Capacity; i++)
+        {
+            int idx = (_writeIndex + i) % Capacity;
+            double v = Math.Clamp(data[idx] / scaleMax, 0.0, 1.0);
+            pts[i] = new PointF(padLeft + i * stepX, baseY - (float)(v * plotH));
+        }
+
+        using var path = new GraphicsPath();
+        path.AddLine(pts[0].X, baseY, pts[0].X, pts[0].Y);
+        path.AddLines(pts);
+        path.AddLine(pts[^1].X, pts[^1].Y, pts[^1].X, baseY);
+        path.CloseFigure();
+
+        g.FillPath(fillBrush, path);
+        g.DrawLines(linePen, pts);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _gridPen.Dispose();
+            _dlPen.Dispose();
+            _ulPen.Dispose();
+            _dlDotBrush.Dispose();
+            _ulDotBrush.Dispose();
+            _dlFill.Dispose();
+            _ulFill.Dispose();
+            _labelBrush.Dispose();
+            _legendFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }

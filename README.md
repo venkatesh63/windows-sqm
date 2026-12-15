@@ -1,15 +1,15 @@
-# Windows 11 SQM / AQM (FQ-CoDel & CAKE-style)
+# WindowsSQM
 
-Standalone Windows 11 `.exe` traffic shaper using the official Microsoft-signed **WinDivert 2.2.2** network filter driver (no VPN required).
+Zero-lag **FQ-CoDel (RFC 8290) + Deficit Token Bucket** Smart Queue Management (SQM) for Windows 10/11 (x64) powered by **WinDivert 2.2.2**.
 
-## Features
-- **No VPN Required**: Intercepts inbound & outbound IPv4/IPv6 packets directly via WinDivert.
-- **True FQ-CoDel (DRR + RFC 8289 CoDel)**: Native TCP congestion control + per-flow fair queuing + tight 2-packet burst for A+ Bufferbloat scores.
-- **Pre-tuned for 200 Mbps Fiber**: Defaults to `150000` kbps, `0` overhead, `3 ms` target, `50 ms` interval, and auto-saves settings.
+## Key Features
+- **Zero-Allocation Packet Path:** Uses `ArrayPool<byte>.Shared` and pooled packet nodes to eliminate .NET garbage-collection pauses under heavy load.
+- **True FQ-CoDel Fair Queuing:** 1,024 flow buckets with 5-tuple IPv4/IPv6 hashing, sparse-flow prioritization for gaming/VoIP/DNS, and RFC 3168 ECN marking.
+- **Low-Jitter Pacing:** Uses 1 ms multimedia timer resolution (`timeBeginPeriod(1)`) and hybrid `ManualResetEventSlim` + `SpinWait` pacing with near-zero idle CPU usage.
+- **Smooth Double-Buffered UI:** Lock-free `Interlocked` telemetry sampled at 250 ms intervals, live throughput graph, live speed updates without restarting the driver, LAN traffic bypass, and system tray support.
 
-## How to Build `WindowsSQM.exe` on GitHub (Free, ~1 Minute)
-1. Unzip `WindowsSQM-Project.zip`.
-2. Create a new GitHub repository and upload all files (including `.github/workflows/build-windows-exe.yml`).
-3. Open the **Actions** tab and wait ~1 minute for **Build Windows 11 SQM EXE** to finish.
-4. Download **`WindowsSQM-Win11-x64`** from **Artifacts**.
-5. Extract all 3 files (`WindowsSQM.exe`, `WinDivert.dll`, `WinDivert64.sys`) into the same folder and double-click **`WindowsSQM.exe`**.
+## Building via GitHub Actions
+1. Push all files from this folder to your GitHub repository (`main` branch).
+2. Open the **Actions** tab and run **Build WindowsSQM (.exe)**.
+3. Download the **`WindowsSQM-win-x64`** artifact ZIP.
+4. Extract `WindowsSQM.exe`, `WinDivert.dll`, and `WinDivert64.sys` into the same folder and run `WindowsSQM.exe` as Administrator.

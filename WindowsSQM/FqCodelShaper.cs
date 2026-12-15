@@ -1,357 +1,585 @@
+using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 
 namespace WindowsSQM;
 
-public enum ShaperMode
-{
-    FqCodel,
-    CakeStyle
-}
-
-public sealed class SqmConfig
-{
-    public int DownloadKbps { get; set; } = 185000;
-    public int UploadKbps { get; set; } = 185000;
-    public int OverheadBytes { get; set; } = 0;
-    public int TargetMs { get; set; } = 5;
-    public int IntervalMs { get; set; } = 100;
-    public ShaperMode Mode { get; set; } = ShaperMode.FqCodel;
-}
-
-public readonly record struct ShaperStats(
-    int ActiveFlows,
-    long PacketsForwarded,
-    long CodelDrops,
-    long TailDrops,
-    double AvgSojournMs,
-    long CurrentKbps);
-
 internal sealed class QueuedPacket
 {
-    public required byte[] Data { get; init; }
-    public required int Length { get; init; }
-    public required WinDivertAddress Addr { get; init; }
-    public required long EnqueueTimestamp { get; init; }
+    public byte[] Buffer = Array.Empty<byte>();
+    public int Length;
+    public WinDivertAddress Address;
+    public long EnqueueTicks;
+    public QueuedPacket? Next;
 }
 
-internal sealed class FqCodelShaper
+internal enum FlowListState : byte
 {
-    private readonly object _lock = new();
-    private readonly double _ticksPerNs = Stopwatch.Frequency / 1_000_000_000.0;
-    private readonly double _nsPerTick = 1_000_000_000.0 / Stopwatch.Frequency;
+    Inactive = 0,
+    New = 1,
+    Old = 2
+}
 
-    private readonly long _targetTicks;
-    private readonly long _intervalTicks;
-    private readonly int _overheadBytes;
-    private readonly int _quantum = 3028;
-    private readonly int _maxTotalPackets = 2048;
+internal sealed class FlowBucket
+{
+    public QueuedPacket? Head;
+    public QueuedPacket? Tail;
+    public int PacketCount;
+    public int ByteCount;
+    public int Deficit;
+    public FlowListState State;
 
-    private readonly double _bytesPerTick;
-    private readonly double _maxBurstBytes;
-    private double _tokensBytes;
-    private long _lastRefillTick;
+    // RFC 8289 CoDel state
+    public bool Dropping;
+    public uint DropCount;
+    public long FirstAboveTimeTicks;
+    public long DropNextTicks;
 
-    private sealed class FlowQueue
+    public void Enqueue(QueuedPacket pkt)
     {
-        public int FlowHash;
-        public readonly Queue<QueuedPacket> Packets = new();
-        public int Deficit;
-        public bool IsNew = true;
-        public bool Active;
-
-        public long FirstAboveTick;
-        public long DropNextTick;
-        public int Count;
-        public bool Dropping;
+        pkt.Next = null;
+        if (Tail is null)
+            Head = Tail = pkt;
+        else
+        {
+            Tail.Next = pkt;
+            Tail = pkt;
+        }
+        PacketCount++;
+        ByteCount += pkt.Length;
     }
 
-    private readonly Dictionary<int, FlowQueue> _flows = new();
-    private readonly LinkedList<FlowQueue> _newFlows = new();
-    private readonly LinkedList<FlowQueue> _oldFlows = new();
-
-    private int _totalQueuedPackets;
-    private long _packetsForwarded;
-    private long _codelDrops;
-    private long _tailDrops;
-    private long _sojournSumTicks;
-    private long _sojournSamples;
-    private long _bytesWindow;
-    private long _windowStartTick;
-    private long _lastMeasuredKbps;
-
-    public FqCodelShaper(int bandwidthKbps, int overheadBytes, int targetMs, int intervalMs)
+    public QueuedPacket? Dequeue()
     {
-        _overheadBytes = Math.Max(0, overheadBytes);
-        _targetTicks = (long)(Math.Max(1, targetMs) * 1_000_000.0 * _ticksPerNs);
-        _intervalTicks = (long)(Math.Max(10, intervalMs) * 1_000_000.0 * _ticksPerNs);
+        var pkt = Head;
+        if (pkt is null) return null;
 
-        double bytesPerSec = Math.Max(64, bandwidthKbps) * 1000.0 / 8.0;
-        _bytesPerTick = bytesPerSec / Stopwatch.Frequency;
+        Head = pkt.Next;
+        if (Head is null) Tail = null;
+        pkt.Next = null;
 
-        // Scale burst to 4 ms of line rate (min 64 KB) for 200 Mbps + Windows LSO jumbo packets
-        _maxBurstBytes = Math.Max(65536.0, bytesPerSec * 0.004);
-        _tokensBytes = _maxBurstBytes;
+        PacketCount--;
+        ByteCount -= pkt.Length;
+        return pkt;
+    }
+}
+
+internal sealed class FqCodelShaper : IDisposable
+{
+    private const int BucketCount = 1024;
+    private const int BucketMask = BucketCount - 1;
+    private const int QuantumBytes = 1514;
+    private const int MtuBytes = 1514;
+    private const int MaxGlobalPackets = 1024;
+    private const int MaxNodePool = 2048;
+
+    private readonly object _queueLock = new();
+    private readonly FlowBucket[] _buckets = new FlowBucket[BucketCount];
+    private readonly LinkedList<int> _newFlows = new();
+    private readonly LinkedList<int> _oldFlows = new();
+    private readonly Stack<QueuedPacket> _nodePool = new(512);
+    private readonly ManualResetEventSlim _packetAvailable = new(false);
+    private readonly uint _hashSeed = (uint)Random.Shared.Next();
+
+    // Live-tunable parameters
+    private double _rateBytesPerSec;
+    private long _targetTicks;
+    private long _intervalTicks;
+    private int _overheadBytes;
+    private bool _ecnEnabled;
+
+    // Token bucket state (only accessed by dequeue thread)
+    private double _tokens;
+    private long _lastTokenTicks;
+
+    // Telemetry counters (lock-free reads from UI)
+    private int _totalPackets;
+    private int _activeFlowCount;
+    private long _bytesSent;
+    private long _packetsSent;
+    private long _packetsDropped;
+    private long _packetsEcnMarked;
+    private long _lastSojournUs;
+
+    public FqCodelShaper(double mbps, double targetMs, double intervalMs, int overheadBytes, bool ecnEnabled)
+    {
+        for (int i = 0; i < BucketCount; i++)
+            _buckets[i] = new FlowBucket();
+
+        UpdateParameters(mbps, targetMs, intervalMs, overheadBytes, ecnEnabled);
+        _lastTokenTicks = Stopwatch.GetTimestamp();
+        _tokens = GetMaxBurstBytes();
+    }
+
+    public void UpdateParameters(double mbps, double targetMs, double intervalMs, int overheadBytes, bool ecnEnabled)
+    {
+        double clampedMbps = Math.Clamp(mbps, 0.25, 10000.0);
+        double clampedTarget = Math.Clamp(targetMs, 1.0, 50.0);
+        double clampedInterval = Math.Clamp(intervalMs, 20.0, 500.0);
+        int clampedOverhead = Math.Clamp(overheadBytes, 0, 128);
+
+        Volatile.Write(ref _rateBytesPerSec, clampedMbps * 125_000.0);
+        Interlocked.Exchange(ref _targetTicks, (long)(clampedTarget * Stopwatch.Frequency / 1000.0));
+        Interlocked.Exchange(ref _intervalTicks, (long)(clampedInterval * Stopwatch.Frequency / 1000.0));
+        Volatile.Write(ref _overheadBytes, clampedOverhead);
+        Volatile.Write(ref _ecnEnabled, ecnEnabled);
+    }
+
+    private double GetMaxBurstBytes()
+    {
+        double rate = Volatile.Read(ref _rateBytesPerSec);
+        return Math.Max(MtuBytes * 2.0, rate * 0.002); // ~2 ms burst cap
+    }
+
+    public void Enqueue(byte[] sourceBuffer, int length, ref WinDivertAddress addr)
+    {
+        if (length <= 0) return;
+
+        int bucketIdx = ComputeFlowHash(sourceBuffer, length, addr.IPv6);
+        byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+        Buffer.BlockCopy(sourceBuffer, 0, rented, 0, length);
 
         long now = Stopwatch.GetTimestamp();
-        _lastRefillTick = now;
-        _windowStartTick = now;
-    }
+        bool signal = false;
 
-    public void Enqueue(int flowHash, QueuedPacket pkt)
-    {
-        lock (_lock)
+        lock (_queueLock)
         {
-            if (_totalQueuedPackets >= _maxTotalPackets)
+            QueuedPacket node = _nodePool.Count > 0 ? _nodePool.Pop() : new QueuedPacket();
+            node.Buffer = rented;
+            node.Length = length;
+            node.Address = addr;
+            node.EnqueueTicks = now;
+            node.Next = null;
+
+            FlowBucket bucket = _buckets[bucketIdx];
+            bucket.Enqueue(node);
+            _totalPackets++;
+
+            if (bucket.State == FlowListState.Inactive)
             {
-                FlowQueue? fattest = null;
-                foreach (var q in _flows.Values)
-                {
-                    if (fattest == null || q.Packets.Count > fattest.Packets.Count)
-                        fattest = q;
-                }
-                if (fattest != null && fattest.Packets.Count > 0)
-                {
-                    fattest.Packets.Dequeue();
-                    _totalQueuedPackets--;
-                    _tailDrops++;
-                }
-                else
-                {
-                    _tailDrops++;
-                    return;
-                }
+                bucket.State = FlowListState.New;
+                bucket.Deficit = QuantumBytes;
+                _newFlows.AddLast(bucketIdx);
+                _activeFlowCount++;
             }
 
-            if (!_flows.TryGetValue(flowHash, out var fq))
+            if (_totalPackets > MaxGlobalPackets)
             {
-                fq = new FlowQueue { FlowHash = flowHash };
-                _flows[flowHash] = fq;
+                DropFromFattestFlowLocked();
             }
 
-            fq.Packets.Enqueue(pkt);
-            _totalQueuedPackets++;
-
-            if (!fq.Active)
-            {
-                fq.Active = true;
-                fq.IsNew = true;
-                fq.Deficit = _quantum;
-                _newFlows.AddLast(fq);
-            }
+            if (_totalPackets == 1)
+                signal = true;
         }
+
+        if (signal)
+            _packetAvailable.Set();
     }
 
-    public QueuedPacket? DequeueIfReady(out double waitMs)
+    public void RunDequeueLoop(IntPtr divertHandle, CancellationToken ct)
     {
-        lock (_lock)
+        _lastTokenTicks = Stopwatch.GetTimestamp();
+        _tokens = GetMaxBurstBytes();
+
+        while (!ct.IsCancellationRequested)
         {
-            if (_totalQueuedPackets == 0)
+            if (Volatile.Read(ref _totalPackets) == 0)
             {
-                waitMs = 0.5;
-                return null;
-            }
-
-            long now = Stopwatch.GetTimestamp();
-            RefillTokens(now);
-
-            if (_tokensBytes < 0.0)
-            {
-                double neededTicks = (-_tokensBytes) / _bytesPerTick;
-                waitMs = (neededTicks * _nsPerTick) / 1_000_000.0;
-                return null;
-            }
-
-            var fq = PickNextFlow();
-            if (fq == null)
-            {
-                waitMs = 0.5;
-                return null;
-            }
-
-            var pkt = CodelDequeue(fq, now);
-
-            if (fq.Packets.Count == 0)
-            {
-                if (fq.IsNew)
+                _packetAvailable.Reset();
+                if (Volatile.Read(ref _totalPackets) == 0)
                 {
-                    fq.IsNew = false;
-                    fq.Deficit = _quantum;
-                    _oldFlows.AddLast(fq);
-                }
-                else
-                {
-                    fq.Active = false;
-                    _flows.Remove(fq.FlowHash);
-                }
-            }
-            else
-            {
-                int wireSize = (pkt?.Length ?? 0) + _overheadBytes;
-                fq.Deficit -= wireSize;
-                if (fq.Deficit <= 0)
-                {
-                    fq.Deficit += _quantum;
-                    fq.IsNew = false;
-                    _oldFlows.AddLast(fq);
-                }
-                else
-                {
-                    if (fq.IsNew) _newFlows.AddFirst(fq);
-                    else _oldFlows.AddFirst(fq);
-                }
-            }
-
-            waitMs = 0.0;
-            if (pkt != null)
-            {
-                int wireBytes = pkt.Length + _overheadBytes;
-                _tokensBytes -= wireBytes;
-                _packetsForwarded++;
-                _bytesWindow += wireBytes;
-                _sojournSumTicks += Math.Max(0L, now - pkt.EnqueueTimestamp);
-                _sojournSamples++;
-                UpdateThroughput(now);
-                return pkt;
-            }
-
-            return null;
-        }
-    }
-
-    private void RefillTokens(long now)
-    {
-        long elapsed = Math.Max(0L, now - _lastRefillTick);
-        _tokensBytes = Math.Min(_maxBurstBytes, _tokensBytes + elapsed * _bytesPerTick);
-        _lastRefillTick = now;
-    }
-
-    private FlowQueue? PickNextFlow()
-    {
-        while (_newFlows.Count > 0)
-        {
-            var f = _newFlows.First!.Value;
-            _newFlows.RemoveFirst();
-            if (f.Packets.Count > 0) return f;
-            f.IsNew = false;
-            _oldFlows.AddLast(f);
-        }
-        while (_oldFlows.Count > 0)
-        {
-            var f = _oldFlows.First!.Value;
-            _oldFlows.RemoveFirst();
-            if (f.Packets.Count > 0) return f;
-            f.Active = false;
-            _flows.Remove(f.FlowHash);
-        }
-        return null;
-    }
-
-    private QueuedPacket? CodelDequeue(FlowQueue fq, long now)
-    {
-        if (fq.Packets.Count == 0) return null;
-        var pkt = fq.Packets.Dequeue();
-        _totalQueuedPackets--;
-
-        bool okToDrop = CheckSojourn(fq, pkt, now);
-        if (fq.Dropping)
-        {
-            if (!okToDrop)
-            {
-                fq.Dropping = false;
-            }
-            else
-            {
-                while (now >= fq.DropNextTick && fq.Dropping)
-                {
-                    _codelDrops++;
-                    if (fq.Packets.Count == 0)
+                    try
                     {
-                        fq.Dropping = false;
-                        return null;
+                        _packetAvailable.Wait(50, ct);
                     }
-                    pkt = fq.Packets.Dequeue();
-                    _totalQueuedPackets--;
-                    okToDrop = CheckSojourn(fq, pkt, now);
-                    if (!okToDrop)
+                    catch (OperationCanceledException)
                     {
-                        fq.Dropping = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Replenish token bucket
+            long now = Stopwatch.GetTimestamp();
+            double rate = Volatile.Read(ref _rateBytesPerSec);
+            double elapsedSec = (now - _lastTokenTicks) / (double)Stopwatch.Frequency;
+            _lastTokenTicks = now;
+
+            if (elapsedSec > 0)
+            {
+                double maxBurst = Math.Max(MtuBytes * 2.0, rate * 0.002);
+                _tokens = Math.Min(maxBurst, _tokens + elapsedSec * rate);
+            }
+
+            // Deficit pacing: wait only when tokens are negative
+            if (_tokens < 0)
+            {
+                double waitMs = (-_tokens / rate) * 1000.0;
+                if (waitMs > 2.2)
+                {
+                    Thread.Sleep((int)Math.Min(waitMs - 1.0, 15.0));
+                }
+                else if (waitMs > 0.04)
+                {
+                    Thread.SpinWait(64);
+                }
+                else
+                {
+                    Thread.Yield();
+                }
+                continue;
+            }
+
+            QueuedPacket? pkt = DequeueFqCodelPacket(now);
+            if (pkt is null)
+                continue;
+
+            int wireBytes = pkt.Length + Volatile.Read(ref _overheadBytes);
+            _tokens -= wireBytes;
+
+            if (!ct.IsCancellationRequested)
+            {
+                WinDivertNative.WinDivertSend(divertHandle, pkt.Buffer, (uint)pkt.Length, out _, ref pkt.Address);
+                Interlocked.Add(ref _bytesSent, wireBytes);
+                Interlocked.Increment(ref _packetsSent);
+            }
+
+            ReturnPacket(pkt);
+        }
+
+        ClearAll();
+    }
+
+    public void WakeUp() => _packetAvailable.Set();
+
+    private QueuedPacket? DequeueFqCodelPacket(long now)
+    {
+        long targetTicks = Interlocked.Read(ref _targetTicks);
+        long intervalTicks = Interlocked.Read(ref _intervalTicks);
+        bool ecnEnabled = Volatile.Read(ref _ecnEnabled);
+
+        lock (_queueLock)
+        {
+            while (_newFlows.Count > 0 || _oldFlows.Count > 0)
+            {
+                bool isNewList = _newFlows.Count > 0;
+                LinkedList<int> activeList = isNewList ? _newFlows : _oldFlows;
+                LinkedListNode<int>? firstNode = activeList.First;
+                if (firstNode is null) break;
+
+                int idx = firstNode.Value;
+                FlowBucket flow = _buckets[idx];
+
+                if (flow.Deficit <= 0)
+                {
+                    flow.Deficit += QuantumBytes;
+                    activeList.RemoveFirst();
+                    activeList.AddLast(firstNode);
+                    continue;
+                }
+
+                QueuedPacket? pkt = CoDelDequeueLocked(flow, now, targetTicks, intervalTicks, ecnEnabled);
+
+                if (pkt is null)
+                {
+                    activeList.RemoveFirst();
+                    if (isNewList)
+                    {
+                        flow.State = FlowListState.Old;
+                        _oldFlows.AddLast(firstNode);
                     }
                     else
                     {
-                        fq.Count++;
-                        fq.DropNextTick = ControlLaw(fq.DropNextTick, fq.Count);
+                        flow.State = FlowListState.Inactive;
+                        flow.Dropping = false;
+                        flow.FirstAboveTimeTicks = 0;
+                        _activeFlowCount--;
+                    }
+                    continue;
+                }
+
+                flow.Deficit -= pkt.Length;
+                return pkt;
+            }
+        }
+
+        return null;
+    }
+
+    private QueuedPacket? CoDelDequeueLocked(
+        FlowBucket flow,
+        long now,
+        long targetTicks,
+        long intervalTicks,
+        bool ecnEnabled)
+    {
+        QueuedPacket? pkt = PopFromFlowLocked(flow);
+        if (pkt is null)
+        {
+            flow.FirstAboveTimeTicks = 0;
+            return null;
+        }
+
+        bool okToDrop = EvaluateSojourn(flow, pkt, now, targetTicks, intervalTicks);
+
+        if (flow.Dropping)
+        {
+            if (!okToDrop)
+            {
+                flow.Dropping = false;
+            }
+            else
+            {
+                while (now >= flow.DropNextTicks && flow.Dropping)
+                {
+                    if (ecnEnabled && TryMarkEcn(pkt))
+                    {
+                        Interlocked.Increment(ref _packetsEcnMarked);
+                        flow.DropCount++;
+                        flow.DropNextTicks = ControlLaw(flow.DropNextTicks, flow.DropCount, intervalTicks);
+                        return pkt;
+                    }
+
+                    DropPacketLocked(pkt);
+                    pkt = PopFromFlowLocked(flow);
+                    if (pkt is null)
+                    {
+                        flow.Dropping = false;
+                        return null;
+                    }
+
+                    okToDrop = EvaluateSojourn(flow, pkt, now, targetTicks, intervalTicks);
+                    if (!okToDrop)
+                    {
+                        flow.Dropping = false;
+                    }
+                    else
+                    {
+                        flow.DropCount++;
+                        flow.DropNextTicks = ControlLaw(flow.DropNextTicks, flow.DropCount, intervalTicks);
                     }
                 }
             }
         }
         else if (okToDrop)
         {
-            _codelDrops++;
-            if (fq.Packets.Count == 0) return null;
-            pkt = fq.Packets.Dequeue();
-            _totalQueuedPackets--;
-            fq.Dropping = true;
-            fq.Count = (fq.Count > 2 && now - fq.DropNextTick < 16 * _intervalTicks) ? fq.Count - 2 : 1;
-            fq.DropNextTick = ControlLaw(now, fq.Count);
+            if (ecnEnabled && TryMarkEcn(pkt))
+            {
+                Interlocked.Increment(ref _packetsEcnMarked);
+                EnterDroppingState(flow, now, intervalTicks);
+                return pkt;
+            }
+
+            DropPacketLocked(pkt);
+            pkt = PopFromFlowLocked(flow);
+            EnterDroppingState(flow, now, intervalTicks);
         }
 
         return pkt;
     }
 
-    private bool CheckSojourn(FlowQueue fq, QueuedPacket pkt, long now)
+    private static void EnterDroppingState(FlowBucket flow, long now, long intervalTicks)
     {
-        long sojourn = now - pkt.EnqueueTimestamp;
-        if (sojourn < _targetTicks || fq.Packets.Count == 0)
+        flow.Dropping = true;
+        if (flow.DropCount > 2 && (now - flow.DropNextTicks) < (intervalTicks * 16))
+            flow.DropCount -= 2;
+        else
+            flow.DropCount = 1;
+
+        flow.DropNextTicks = ControlLaw(now, flow.DropCount, intervalTicks);
+    }
+
+    private bool EvaluateSojourn(FlowBucket flow, QueuedPacket pkt, long now, long targetTicks, long intervalTicks)
+    {
+        long sojournTicks = Math.Max(0, now - pkt.EnqueueTicks);
+        long sojournUs = (sojournTicks * 1_000_000L) / Stopwatch.Frequency;
+        Interlocked.Exchange(ref _lastSojournUs, sojournUs);
+
+        if (sojournTicks < targetTicks || flow.ByteCount <= MtuBytes)
         {
-            fq.FirstAboveTick = 0;
+            flow.FirstAboveTimeTicks = 0;
             return false;
         }
-        if (fq.FirstAboveTick == 0)
+
+        if (flow.FirstAboveTimeTicks == 0)
         {
-            fq.FirstAboveTick = now + _intervalTicks;
+            flow.FirstAboveTimeTicks = now + intervalTicks;
             return false;
         }
-        return now >= fq.FirstAboveTick;
+
+        return now >= flow.FirstAboveTimeTicks;
     }
 
-    private long ControlLaw(long t, int count)
+    private static long ControlLaw(long baseTicks, uint count, long intervalTicks)
     {
-        return t + (long)(_intervalTicks / Math.Sqrt(Math.Max(1, count)));
+        double divisor = Math.Sqrt(Math.Max(1u, count));
+        return baseTicks + (long)(intervalTicks / divisor);
     }
 
-    private void UpdateThroughput(long now)
+    private static bool TryMarkEcn(QueuedPacket pkt)
     {
-        long elapsed = now - _windowStartTick;
-        if (elapsed >= Stopwatch.Frequency)
+        byte[] buf = pkt.Buffer;
+        int len = pkt.Length;
+
+        if (!pkt.Address.IPv6)
         {
-            double seconds = (double)elapsed / Stopwatch.Frequency;
-            _lastMeasuredKbps = (long)((_bytesWindow * 8.0 / seconds) / 1000.0);
-            _bytesWindow = 0;
-            _windowStartTick = now;
-        }
-    }
-
-    public ShaperStats SnapshotStats()
-    {
-        lock (_lock)
-        {
-            long now = Stopwatch.GetTimestamp();
-            if (now - _windowStartTick >= (long)(Stopwatch.Frequency * 1.5))
+            if (len < 20 || (buf[0] >> 4) != 4) return false;
+            int ecn = buf[1] & 0x03;
+            if (ecn is 1 or 2) // ECT(1) or ECT(0)
             {
-                _lastMeasuredKbps = 0;
-                _bytesWindow = 0;
-                _windowStartTick = now;
+                buf[1] = (byte)(buf[1] | 0x03); // Set CE
+                WinDivertNative.WinDivertHelperCalcChecksums(buf, (uint)len, ref pkt.Address, WinDivertNative.HelperNoPayloadChecksums);
+                return true;
             }
-            double avgMs = _sojournSamples > 0
-                ? ((double)_sojournSumTicks / _sojournSamples) * _nsPerTick / 1_000_000.0
-                : 0.0;
-            return new ShaperStats(
-                _flows.Count,
-                _packetsForwarded,
-                _codelDrops,
-                _tailDrops,
-                avgMs,
-                _lastMeasuredKbps);
+            return false;
         }
+        else
+        {
+            if (len < 40 || (buf[0] >> 4) != 6) return false;
+            int ecn = (buf[1] >> 4) & 0x03;
+            if (ecn is 1 or 2)
+            {
+                buf[1] = (byte)(buf[1] | 0x30); // Set CE in IPv6 Traffic Class
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private QueuedPacket? PopFromFlowLocked(FlowBucket flow)
+    {
+        QueuedPacket? pkt = flow.Dequeue();
+        if (pkt is not null)
+            _totalPackets--;
+        return pkt;
+    }
+
+    private void DropFromFattestFlowLocked()
+    {
+        int fattestIdx = -1;
+        int maxBytes = -1;
+
+        for (int i = 0; i < BucketCount; i++)
+        {
+            int b = _buckets[i].ByteCount;
+            if (b > maxBytes)
+            {
+                maxBytes = b;
+                fattestIdx = i;
+            }
+        }
+
+        if (fattestIdx >= 0)
+        {
+            QueuedPacket? victim = PopFromFlowLocked(_buckets[fattestIdx]);
+            if (victim is not null)
+                DropPacketLocked(victim);
+        }
+    }
+
+    private void DropPacketLocked(QueuedPacket pkt)
+    {
+        Interlocked.Increment(ref _packetsDropped);
+        ReturnPacketBufferOnly(pkt);
+        if (_nodePool.Count < MaxNodePool)
+            _nodePool.Push(pkt);
+    }
+
+    private void ReturnPacket(QueuedPacket pkt)
+    {
+        ReturnPacketBufferOnly(pkt);
+        lock (_queueLock)
+        {
+            if (_nodePool.Count < MaxNodePool)
+                _nodePool.Push(pkt);
+        }
+    }
+
+    private static void ReturnPacketBufferOnly(QueuedPacket pkt)
+    {
+        if (pkt.Buffer.Length > 0)
+        {
+            ArrayPool<byte>.Shared.Return(pkt.Buffer);
+            pkt.Buffer = Array.Empty<byte>();
+        }
+        pkt.Length = 0;
+        pkt.Next = null;
+    }
+
+    public void ClearAll()
+    {
+        lock (_queueLock)
+        {
+            for (int i = 0; i < BucketCount; i++)
+            {
+                FlowBucket bucket = _buckets[i];
+                while (bucket.Dequeue() is { } pkt)
+                {
+                    ReturnPacketBufferOnly(pkt);
+                    if (_nodePool.Count < MaxNodePool)
+                        _nodePool.Push(pkt);
+                }
+                bucket.State = FlowListState.Inactive;
+                bucket.Dropping = false;
+                bucket.FirstAboveTimeTicks = 0;
+            }
+            _newFlows.Clear();
+            _oldFlows.Clear();
+            _totalPackets = 0;
+            _activeFlowCount = 0;
+        }
+    }
+
+    private int ComputeFlowHash(byte[] buf, int len, bool isIpv6)
+    {
+        uint h = 2166136261u ^ _hashSeed;
+
+        if (!isIpv6 && len >= 20 && (buf[0] >> 4) == 4)
+        {
+            int ihl = (buf[0] & 0x0F) * 4;
+            byte proto = buf[9];
+            h = Mix(h, proto);
+            h = Mix4(h, buf, 12); // Src IP
+            h = Mix4(h, buf, 16); // Dst IP
+            if ((proto == 6 || proto == 17) && ihl >= 20 && len >= ihl + 4)
+                h = Mix4(h, buf, ihl); // SrcPort + DstPort
+        }
+        else if (isIpv6 && len >= 40 && (buf[0] >> 4) == 6)
+        {
+            byte proto = buf[6];
+            h = Mix(h, proto);
+            for (int off = 8; off < 40; off += 4)
+                h = Mix4(h, buf, off); // Src + Dst IPv6
+            if ((proto == 6 || proto == 17) && len >= 44)
+                h = Mix4(h, buf, 40); // SrcPort + DstPort
+        }
+
+        h ^= h >> 16;
+        return (int)(h & BucketMask);
+    }
+
+    private static uint Mix(uint h, uint v) => (h ^ v) * 16777619u;
+
+    private static uint Mix4(uint h, byte[] b, int o)
+    {
+        uint v = (uint)(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24));
+        return (h ^ v) * 16777619u;
+    }
+
+    public long TotalBytesSent => Interlocked.Read(ref _bytesSent);
+    public long TotalPacketsSent => Interlocked.Read(ref _packetsSent);
+    public long TotalDropped => Interlocked.Read(ref _packetsDropped);
+    public long TotalEcnMarked => Interlocked.Read(ref _packetsEcnMarked);
+    public int QueueDepth => Volatile.Read(ref _totalPackets);
+    public int ActiveFlows => Volatile.Read(ref _activeFlowCount);
+    public double LastSojournMs => Interlocked.Read(ref _lastSojournUs) / 1000.0;
+
+    public void Dispose()
+    {
+        ClearAll();
+        _packetAvailable.Dispose();
     }
 }

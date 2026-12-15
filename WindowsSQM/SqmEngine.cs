@@ -1,172 +1,338 @@
+using System;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading;
 
 namespace WindowsSQM;
 
+internal sealed record SqmConfig(
+    double DownloadMbps,
+    double UploadMbps,
+    double TargetMs,
+    double IntervalMs,
+    int OverheadBytes,
+    bool EcnEnabled,
+    bool BypassLanTraffic);
+
+internal readonly record struct SqmTelemetry(
+    bool IsRunning,
+    double DownloadMbps,
+    double UploadMbps,
+    double DownloadSojournMs,
+    double UploadSojournMs,
+    int DownloadQueueDepth,
+    int UploadQueueDepth,
+    int ActiveFlows,
+    long TotalDropped,
+    long TotalEcnMarked,
+    long LanBypassedPackets);
+
 internal sealed class SqmEngine : IDisposable
 {
-    private IntPtr _handle = WinDivertNative.InvalidHandle;
-    private volatile bool _running;
+    private const int MaxPacketSize = 65536;
+    private const string DivertFilter = "!loopback and (ip or ipv6)";
 
-    private FqCodelShaper? _downloadShaper;
-    private FqCodelShaper? _uploadShaper;
+    private readonly object _lifecycleLock = new();
+    private IntPtr _handle = WinDivertNative.InvalidHandleValue;
+    private CancellationTokenSource? _cts;
+    private FqCodelShaper? _ingress;
+    private FqCodelShaper? _egress;
+    private Thread? _recvThread;
+    private Thread? _ingressThread;
+    private Thread? _egressThread;
 
-    private Thread? _captureThread;
-    private Thread? _downloadThread;
-    private Thread? _uploadThread;
+    private bool _bypassLan;
+    private bool _timerPeriodSet;
+    private long _lanBypassedPackets;
 
-    public bool IsRunning => _running;
+    // Throughput delta tracking
+    private long _prevDlBytes;
+    private long _prevUlBytes;
+    private long _prevSampleTicks;
 
-    public string Start(SqmConfig cfg)
+    public bool IsRunning { get; private set; }
+    public string? LastError { get; private set; }
+
+    public static bool IsAdministrator()
     {
-        Stop();
+        using var id = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+    }
 
-        string filter = "(ip or ipv6) and !loopback";
-        IntPtr h = WinDivertNative.WinDivertOpen(filter, WinDivertNative.LayerNetwork, 0, 0);
-        if (h == WinDivertNative.InvalidHandle)
+    public static bool HasWinDivertFiles(out string missingMessage)
+    {
+        string baseDir = AppContext.BaseDirectory;
+        bool hasDll = File.Exists(Path.Combine(baseDir, "WinDivert.dll"));
+        bool hasSys = File.Exists(Path.Combine(baseDir, "WinDivert64.sys"));
+
+        if (!hasDll || !hasSys)
         {
-            int err = Marshal.GetLastWin32Error();
-            return err switch
-            {
-                5 => "Access denied (Error 5). Run WindowsSQM.exe as Administrator.",
-                2 => "WinDivert64.sys not found. Keep WinDivert.dll and WinDivert64.sys in the same folder as WindowsSQM.exe.",
-                577 => "Driver signature blocked (Error 577). Check Secure Boot / Windows Defender exclusions.",
-                _ => $"WinDivertOpen failed with Win32 Error {err}."
-            };
+            missingMessage = $"Missing required driver files in {baseDir} (WinDivert.dll: {(hasDll ? "OK" : "MISSING")}, WinDivert64.sys: {(hasSys ? "OK" : "MISSING")}).";
+            return false;
         }
 
-        _handle = h;
-        _downloadShaper = new FqCodelShaper(cfg.DownloadKbps, cfg.OverheadBytes, cfg.TargetMs, cfg.IntervalMs);
-        _uploadShaper = new FqCodelShaper(cfg.UploadKbps, cfg.OverheadBytes, cfg.TargetMs, cfg.IntervalMs);
+        missingMessage = string.Empty;
+        return true;
+    }
 
-        WinDivertNative.timeBeginPeriod(1);
-        _running = true;
+    public bool Start(SqmConfig config, out string error)
+    {
+        lock (_lifecycleLock)
+        {
+            if (IsRunning)
+            {
+                error = string.Empty;
+                return true;
+            }
 
-        _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "SQM-Capture", Priority = ThreadPriority.AboveNormal };
-        _downloadThread = new Thread(() => PacerLoop(_downloadShaper)) { IsBackground = true, Name = "SQM-DownloadPacer", Priority = ThreadPriority.AboveNormal };
-        _uploadThread = new Thread(() => PacerLoop(_uploadShaper)) { IsBackground = true, Name = "SQM-UploadPacer", Priority = ThreadPriority.AboveNormal };
+            if (!IsAdministrator())
+            {
+                error = "Administrator privileges are required to load the WinDivert packet driver.";
+                LastError = error;
+                return false;
+            }
 
-        _captureThread.Start();
-        _downloadThread.Start();
-        _uploadThread.Start();
+            if (!HasWinDivertFiles(out string missing))
+            {
+                error = missing;
+                LastError = error;
+                return false;
+            }
 
-        return "OK";
+            IntPtr handle;
+            try
+            {
+                handle = WinDivertNative.WinDivertOpen(DivertFilter, WinDivertLayer.Network, 0, 0);
+            }
+            catch (DllNotFoundException)
+            {
+                error = "Failed to load WinDivert.dll. Ensure WinDivert 2.2.2 (x64) is placed beside WindowsSQM.exe.";
+                LastError = error;
+                return false;
+            }
+            catch (BadImageFormatException)
+            {
+                error = "Architecture mismatch: use the 64-bit (x64) WinDivert.dll and WinDivert64.sys.";
+                LastError = error;
+                return false;
+            }
+
+            if (handle == WinDivertNative.InvalidHandleValue || handle == IntPtr.Zero)
+            {
+                int code = Marshal.GetLastWin32Error();
+                error = WinDivertNative.DescribeWin32Error(code);
+                LastError = error;
+                return false;
+            }
+
+            // Generous kernel buffer so FQ-CoDel makes the drop decisions instead of kernel tail-drop
+            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueLength, 8192);
+            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueTime, 2000);
+            WinDivertNative.WinDivertSetParam(handle, WinDivertParam.QueueSize, 16_777_216);
+
+            _handle = handle;
+            _bypassLan = config.BypassLanTraffic;
+            _cts = new CancellationTokenSource();
+            _ingress = new FqCodelShaper(config.DownloadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
+            _egress = new FqCodelShaper(config.UploadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
+
+            Interlocked.Exchange(ref _lanBypassedPackets, 0);
+            _prevDlBytes = 0;
+            _prevUlBytes = 0;
+            _prevSampleTicks = Stopwatch.GetTimestamp();
+
+            WinDivertNative.TimeBeginPeriod(1);
+            _timerPeriodSet = true;
+
+            CancellationToken token = _cts.Token;
+
+            _ingressThread = new Thread(() => _ingress.RunDequeueLoop(_handle, token))
+            {
+                Name = "SQM-Ingress",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal
+            };
+
+            _egressThread = new Thread(() => _egress.RunDequeueLoop(_handle, token))
+            {
+                Name = "SQM-Egress",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal
+            };
+
+            _recvThread = new Thread(() => ReceiveLoop(token))
+            {
+                Name = "SQM-Recv",
+                IsBackground = true,
+                Priority = ThreadPriority.Highest
+            };
+
+            _ingressThread.Start();
+            _egressThread.Start();
+            _recvThread.Start();
+
+            IsRunning = true;
+            LastError = null;
+            error = string.Empty;
+            return true;
+        }
+    }
+
+    public void UpdateLiveConfig(SqmConfig config)
+    {
+        Volatile.Write(ref _bypassLan, config.BypassLanTraffic);
+        _ingress?.UpdateParameters(config.DownloadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
+        _egress?.UpdateParameters(config.UploadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
     }
 
     public void Stop()
     {
-        if (!_running && _handle == WinDivertNative.InvalidHandle)
-            return;
-
-        _running = false;
-
-        if (_handle != WinDivertNative.InvalidHandle)
+        lock (_lifecycleLock)
         {
-            WinDivertNative.WinDivertShutdown(_handle, WinDivertNative.ShutdownBoth);
-            WinDivertNative.WinDivertClose(_handle);
-            _handle = WinDivertNative.InvalidHandle;
-        }
+            if (!IsRunning && _handle == WinDivertNative.InvalidHandleValue)
+                return;
 
-        _captureThread?.Join(500);
-        _downloadThread?.Join(500);
-        _uploadThread?.Join(500);
+            IsRunning = false;
 
-        WinDivertNative.timeEndPeriod(1);
-    }
+            try { _cts?.Cancel(); } catch { /* ignore */ }
 
-    public (ShaperStats Download, ShaperStats Upload) GetStats()
-    {
-        var d = _downloadShaper?.SnapshotStats() ?? default;
-        var u = _uploadShaper?.SnapshotStats() ?? default;
-        return (d, u);
-    }
-
-    private void CaptureLoop()
-    {
-        byte[] recvBuf = new byte[65535];
-        while (_running)
-        {
-            var addr = new WinDivertAddress();
-            if (!WinDivertNative.WinDivertRecv(_handle, recvBuf, (uint)recvBuf.Length, out uint recvLen, ref addr))
+            if (_handle != WinDivertNative.InvalidHandleValue && _handle != IntPtr.Zero)
             {
-                if (!_running) break;
+                // Unblock WinDivertRecv cleanly before closing
+                WinDivertNative.WinDivertShutdown(_handle, WinDivertShutdownMode.Both);
+            }
+
+            _ingress?.WakeUp();
+            _egress?.WakeUp();
+
+            _recvThread?.Join(1200);
+            _ingressThread?.Join(1200);
+            _egressThread?.Join(1200);
+
+            if (_handle != WinDivertNative.InvalidHandleValue && _handle != IntPtr.Zero)
+            {
+                WinDivertNative.WinDivertClose(_handle);
+                _handle = WinDivertNative.InvalidHandleValue;
+            }
+
+            _ingress?.Dispose();
+            _egress?.Dispose();
+            _ingress = null;
+            _egress = null;
+
+            _cts?.Dispose();
+            _cts = null;
+
+            if (_timerPeriodSet)
+            {
+                WinDivertNative.TimeEndPeriod(1);
+                _timerPeriodSet = false;
+            }
+        }
+    }
+
+    private void ReceiveLoop(CancellationToken ct)
+    {
+        byte[] rxBuf = new byte[MaxPacketSize];
+        WinDivertAddress addr = default;
+
+        while (!ct.IsCancellationRequested)
+        {
+            bool ok = WinDivertNative.WinDivertRecv(_handle, rxBuf, (uint)rxBuf.Length, out uint recvLen, ref addr);
+            if (!ok)
+            {
+                if (ct.IsCancellationRequested) break;
+                int err = Marshal.GetLastWin32Error();
+                if (err == 995 || err == 6 || err == 232) // Aborted / Closed / Shutdown
+                    break;
                 continue;
             }
 
-            if (recvLen == 0) continue;
+            int len = (int)recvLen;
+            if (len <= 0) continue;
 
-            byte[] copy = new byte[recvLen];
-            Buffer.BlockCopy(recvBuf, 0, copy, 0, (int)recvLen);
-
-            int flowHash = ComputeFlowHash(copy, (int)recvLen);
-            var qp = new QueuedPacket
+            if (Volatile.Read(ref _bypassLan) && IsLocalLanTraffic(rxBuf, len, addr.IPv6))
             {
-                Data = copy,
-                Length = (int)recvLen,
-                Addr = addr,
-                EnqueueTimestamp = Stopwatch.GetTimestamp()
-            };
+                WinDivertNative.WinDivertSend(_handle, rxBuf, recvLen, out _, ref addr);
+                Interlocked.Increment(ref _lanBypassedPackets);
+                continue;
+            }
 
             if (addr.Outbound)
-                _uploadShaper?.Enqueue(flowHash, qp);
+                _egress?.Enqueue(rxBuf, len, ref addr);
             else
-                _downloadShaper?.Enqueue(flowHash, qp);
+                _ingress?.Enqueue(rxBuf, len, ref addr);
         }
     }
 
-    private void PacerLoop(FqCodelShaper shaper)
+    private static bool IsLocalLanTraffic(byte[] buf, int len, bool isIpv6)
     {
-        var spin = new SpinWait();
-        while (_running)
+        if (!isIpv6)
         {
-            var pkt = shaper.DequeueIfReady(out double waitMs);
-            if (pkt != null)
-            {
-                spin.Reset();
-                var addr = pkt.Addr;
-                WinDivertNative.WinDivertSend(_handle, pkt.Data, (uint)pkt.Length, out _, ref addr);
-            }
-            else if (waitMs >= 1.2)
-            {
-                Thread.Sleep(1);
-            }
-            else
-            {
-                spin.SpinOnce();
-            }
+            if (len < 20 || (buf[0] >> 4) != 4) return false;
+            return IsPrivateOrLocalIpv4(buf, 12) && IsPrivateOrLocalIpv4(buf, 16);
+        }
+        else
+        {
+            if (len < 40 || (buf[0] >> 4) != 6) return false;
+            return IsLocalIpv6(buf, 8) && IsLocalIpv6(buf, 24);
         }
     }
 
-    private static int ComputeFlowHash(byte[] pkt, int len)
+    private static bool IsPrivateOrLocalIpv4(byte[] b, int o)
     {
-        if (len < 20) return 0;
-        int version = (pkt[0] >> 4) & 0x0F;
-        unchecked
+        byte a = b[o];
+        byte c = b[o + 1];
+        return a == 10
+            || (a == 172 && c >= 16 && c <= 31)
+            || (a == 192 && c == 168)
+            || (a == 169 && c == 254)
+            || a >= 224; // Multicast & Broadcast
+    }
+
+    private static bool IsLocalIpv6(byte[] b, int o)
+    {
+        byte b0 = b[o];
+        byte b1 = b[o + 1];
+        return (b0 == 0xFE && (b1 & 0xC0) == 0x80) // fe80::/10 link-local
+            || (b0 & 0xFE) == 0xFC                 // fc00::/7 ULA
+            || b0 == 0xFF;                         // ff00::/8 multicast
+    }
+
+    public SqmTelemetry SampleTelemetry()
+    {
+        if (!IsRunning || _ingress is null || _egress is null)
         {
-            int h = 17;
-            if (version == 4)
-            {
-                int ihl = (pkt[0] & 0x0F) * 4;
-                int proto = pkt[9];
-                h = h * 31 + proto;
-                for (int i = 12; i < 20; i++) h = h * 31 + pkt[i];
-                if ((proto == 6 || proto == 17) && len >= ihl + 4)
-                {
-                    for (int i = ihl; i < ihl + 4; i++) h = h * 31 + pkt[i];
-                }
-            }
-            else if (version == 6 && len >= 40)
-            {
-                int proto = pkt[6];
-                h = h * 31 + proto;
-                for (int i = 8; i < 40; i++) h = h * 31 + pkt[i];
-                if ((proto == 6 || proto == 17) && len >= 44)
-                {
-                    for (int i = 40; i < 44; i++) h = h * 31 + pkt[i];
-                }
-            }
-            return h;
+            return new SqmTelemetry(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         }
+
+        long now = Stopwatch.GetTimestamp();
+        double dt = Math.Max(0.05, (now - _prevSampleTicks) / (double)Stopwatch.Frequency);
+        _prevSampleTicks = now;
+
+        long curDl = _ingress.TotalBytesSent;
+        long curUl = _egress.TotalBytesSent;
+
+        double dlMbps = ((curDl - _prevDlBytes) * 8.0) / (dt * 1_000_000.0);
+        double ulMbps = ((curUl - _prevUlBytes) * 8.0) / (dt * 1_000_000.0);
+
+        _prevDlBytes = curDl;
+        _prevUlBytes = curUl;
+
+        return new SqmTelemetry(
+            IsRunning: true,
+            DownloadMbps: Math.Max(0, dlMbps),
+            UploadMbps: Math.Max(0, ulMbps),
+            DownloadSojournMs: _ingress.LastSojournMs,
+            UploadSojournMs: _egress.LastSojournMs,
+            DownloadQueueDepth: _ingress.QueueDepth,
+            UploadQueueDepth: _egress.QueueDepth,
+            ActiveFlows: _ingress.ActiveFlows + _egress.ActiveFlows,
+            TotalDropped: _ingress.TotalDropped + _egress.TotalDropped,
+            TotalEcnMarked: _ingress.TotalEcnMarked + _egress.TotalEcnMarked,
+            LanBypassedPackets: Interlocked.Read(ref _lanBypassedPackets));
     }
 
     public void Dispose() => Stop();
