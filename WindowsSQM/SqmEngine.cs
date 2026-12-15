@@ -133,8 +133,8 @@ internal sealed class SqmEngine : IDisposable
             _handle = handle;
             _bypassLan = config.BypassLanTraffic;
             _cts = new CancellationTokenSource();
-            _ingress = new FqCodelShaper(config.DownloadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
-            _egress = new FqCodelShaper(config.UploadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
+            _ingress = new FqCodelShaper(true, config.DownloadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
+            _egress = new FqCodelShaper(false, config.UploadMbps, config.TargetMs, config.IntervalMs, config.OverheadBytes, config.EcnEnabled);
 
             Interlocked.Exchange(ref _lanBypassedPackets, 0);
             _prevDlBytes = 0;

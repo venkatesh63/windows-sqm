@@ -71,17 +71,25 @@ internal sealed class FqCodelShaper : IDisposable
     private const int BucketMask = BucketCount - 1;
     private const int MtuBytes = 1514;
     private const int MaxJumboFrameBytes = 65536;
+    private const int ControlPacketMaxBytes = 128; // Pure TCP ACKs, ICMP pings, DNS, small probes
+    private const int MaxControlQueuePackets = 512;
     private const int MaxGlobalPackets = 4096;
-    private const int MaxGlobalBytes = 4 * 1024 * 1024; // 4 MB safety cap
+    private const int MaxGlobalBytes = 4 * 1024 * 1024;
     private const int MaxNodePool = 4096;
 
     private readonly object _queueLock = new();
+    private readonly bool _isIngress;
     private readonly FlowBucket[] _buckets = new FlowBucket[BucketCount];
     private readonly LinkedList<int> _newFlows = new();
     private readonly LinkedList<int> _oldFlows = new();
     private readonly Stack<QueuedPacket> _nodePool = new(1024);
     private readonly ManualResetEventSlim _packetAvailable = new(false);
     private readonly uint _hashSeed = (uint)Random.Shared.Next();
+
+    // Fast-path FIFO for pure TCP ACKs & tiny latency probes (metered by token bucket)
+    private QueuedPacket? _ctrlHead;
+    private QueuedPacket? _ctrlTail;
+    private int _ctrlCount;
 
     // Live-tunable parameters
     private double _rateBytesPerSec;
@@ -105,8 +113,9 @@ internal sealed class FqCodelShaper : IDisposable
     private long _packetsEcnMarked;
     private long _lastSojournUs;
 
-    public FqCodelShaper(double mbps, double targetMs, double intervalMs, int overheadBytes, bool ecnEnabled)
+    public FqCodelShaper(bool isIngress, double mbps, double targetMs, double intervalMs, int overheadBytes, bool ecnEnabled)
     {
+        _isIngress = isIngress;
         for (int i = 0; i < BucketCount; i++)
             _buckets[i] = new FlowBucket();
 
@@ -122,7 +131,6 @@ internal sealed class FqCodelShaper : IDisposable
         double clampedInterval = Math.Clamp(intervalMs, 20.0, 500.0);
         int clampedOverhead = Math.Clamp(overheadBytes, 0, 128);
 
-        // Scale DRR quantum gracefully for high-speed links with Windows LSO/RSC frames
         int quantum = clampedMbps >= 100.0 ? 4542 : MtuBytes;
 
         Volatile.Write(ref _rateBytesPerSec, clampedMbps * 125_000.0);
@@ -136,15 +144,20 @@ internal sealed class FqCodelShaper : IDisposable
     private double GetMaxBurstBytes()
     {
         double rate = Volatile.Read(ref _rateBytesPerSec);
-        // Accommodate at least one 64 KB Windows RSC/LSO coalesced frame without stalling
-        return Math.Max(MaxJumboFrameBytes, rate * 0.004);
+        // Tight 1ms (~6 KB) burst cap on ingress prevents bursts from overflowing ISP downstream buffers;
+        // Egress keeps 64 KB burst credit for Windows LSO frames.
+        return _isIngress
+            ? Math.Max(MtuBytes * 4.0, rate * 0.001)
+            : Math.Max(MaxJumboFrameBytes, rate * 0.004);
     }
 
     public void Enqueue(byte[] sourceBuffer, int length, ref WinDivertAddress addr)
     {
         if (length <= 0) return;
 
-        int bucketIdx = ComputeFlowHash(sourceBuffer, length, addr.IPv6);
+        bool isControl = length <= ControlPacketMaxBytes && IsControlOrAckPacket(sourceBuffer, length, addr.IPv6);
+        int bucketIdx = isControl ? 0 : ComputeFlowHash(sourceBuffer, length, addr.IPv6);
+
         byte[] rented = ArrayPool<byte>.Shared.Rent(length);
         Buffer.BlockCopy(sourceBuffer, 0, rented, 0, length);
 
@@ -161,23 +174,39 @@ internal sealed class FqCodelShaper : IDisposable
             node.EnqueueTicks = now;
             node.Next = null;
 
-            FlowBucket bucket = _buckets[bucketIdx];
-            bucket.Enqueue(node);
-            _totalPackets++;
-            _totalBytes += length;
-
-            if (bucket.State == FlowListState.Inactive)
+            if (isControl && _ctrlCount < MaxControlQueuePackets)
             {
-                bucket.State = FlowListState.New;
-                bucket.Deficit = quantum;
-                _newFlows.AddLast(bucketIdx);
-                _activeFlowCount++;
+                if (_ctrlTail is null)
+                    _ctrlHead = _ctrlTail = node;
+                else
+                {
+                    _ctrlTail.Next = node;
+                    _ctrlTail = node;
+                }
+                _ctrlCount++;
+                _totalPackets++;
+                _totalBytes += length;
             }
-
-            while (_totalPackets > MaxGlobalPackets || _totalBytes > MaxGlobalBytes)
+            else
             {
-                if (!DropFromFattestFlowLocked())
-                    break;
+                FlowBucket bucket = _buckets[bucketIdx];
+                bucket.Enqueue(node);
+                _totalPackets++;
+                _totalBytes += length;
+
+                if (bucket.State == FlowListState.Inactive)
+                {
+                    bucket.State = FlowListState.New;
+                    bucket.Deficit = quantum;
+                    _newFlows.AddLast(bucketIdx);
+                    _activeFlowCount++;
+                }
+
+                while (_totalPackets > MaxGlobalPackets || _totalBytes > MaxGlobalBytes)
+                {
+                    if (!DropFromFattestFlowLocked())
+                        break;
+                }
             }
 
             if (_totalPackets == 1)
@@ -219,7 +248,9 @@ internal sealed class FqCodelShaper : IDisposable
 
             if (elapsedSec > 0)
             {
-                double maxBurst = Math.Max(MaxJumboFrameBytes, rate * 0.004);
+                double maxBurst = _isIngress
+                    ? Math.Max(MtuBytes * 4.0, rate * 0.001)
+                    : Math.Max(MaxJumboFrameBytes, rate * 0.004);
                 _tokens = Math.Min(maxBurst, _tokens + elapsedSec * rate);
             }
 
@@ -241,11 +272,10 @@ internal sealed class FqCodelShaper : IDisposable
                 continue;
             }
 
-            QueuedPacket? pkt = DequeueFqCodelPacket(now);
+            QueuedPacket? pkt = DequeueNextPacket(now);
             if (pkt is null)
                 continue;
 
-            // Account overhead per ~1500B segment so coalesced RSC/LSO frames get accurate wire byte pacing
             int segmentCount = Math.Max(1, (pkt.Length + 1459) / 1460);
             int wireBytes = pkt.Length + (segmentCount * Volatile.Read(ref _overheadBytes));
             _tokens -= wireBytes;
@@ -265,7 +295,7 @@ internal sealed class FqCodelShaper : IDisposable
 
     public void WakeUp() => _packetAvailable.Set();
 
-    private QueuedPacket? DequeueFqCodelPacket(long now)
+    private QueuedPacket? DequeueNextPacket(long now)
     {
         long targetTicks = Interlocked.Read(ref _targetTicks);
         long intervalTicks = Interlocked.Read(ref _intervalTicks);
@@ -274,6 +304,23 @@ internal sealed class FqCodelShaper : IDisposable
 
         lock (_queueLock)
         {
+            // 1. Always drain pure TCP ACKs / ICMP / DNS latency probes first (still token-bucket metered)
+            if (_ctrlHead is not null)
+            {
+                QueuedPacket ctrl = _ctrlHead;
+                _ctrlHead = ctrl.Next;
+                if (_ctrlHead is null) _ctrlTail = null;
+                ctrl.Next = null;
+                _ctrlCount--;
+                _totalPackets--;
+                _totalBytes -= ctrl.Length;
+
+                long sojournUs = (Math.Max(0, now - ctrl.EnqueueTicks) * 1_000_000L) / Stopwatch.Frequency;
+                Interlocked.Exchange(ref _lastSojournUs, sojournUs);
+                return ctrl;
+            }
+
+            // 2. Standard RFC 8290 DRR + CoDel across 1,024 flows
             while (_newFlows.Count > 0 || _oldFlows.Count > 0)
             {
                 bool isNewList = _newFlows.Count > 0;
@@ -460,6 +507,39 @@ internal sealed class FqCodelShaper : IDisposable
         }
     }
 
+    private static bool IsControlOrAckPacket(byte[] buf, int len, bool isIpv6)
+    {
+        if (!isIpv6 && len >= 20 && (buf[0] >> 4) == 4)
+        {
+            byte proto = buf[9];
+            if (proto == 1) return true; // ICMP ping
+            int ihl = (buf[0] & 0x0F) * 4;
+            if (proto == 6 && len >= ihl + 14)
+            {
+                int tcpHdrLen = ((buf[ihl + 12] >> 4) & 0x0F) * 4;
+                int payloadLen = len - ihl - tcpHdrLen;
+                byte flags = buf[ihl + 13];
+                // Pure TCP ACK (ACK flag set, no SYN/FIN/RST, 0 payload bytes)
+                return payloadLen <= 0 && (flags & 0x17) == 0x10;
+            }
+            return proto == 17 && len <= 100; // Small DNS / game / probe UDP
+        }
+        if (isIpv6 && len >= 40 && (buf[0] >> 4) == 6)
+        {
+            byte proto = buf[6];
+            if (proto == 58) return true; // ICMPv6
+            if (proto == 6 && len >= 54)
+            {
+                int tcpHdrLen = ((buf[52] >> 4) & 0x0F) * 4;
+                int payloadLen = len - 40 - tcpHdrLen;
+                byte flags = buf[53];
+                return payloadLen <= 0 && (flags & 0x17) == 0x10;
+            }
+            return proto == 17 && len <= 120;
+        }
+        return false;
+    }
+
     private QueuedPacket? PopFromFlowLocked(FlowBucket flow)
     {
         QueuedPacket? pkt = flow.Dequeue();
@@ -531,6 +611,17 @@ internal sealed class FqCodelShaper : IDisposable
     {
         lock (_queueLock)
         {
+            while (_ctrlHead is not null)
+            {
+                QueuedPacket pkt = _ctrlHead;
+                _ctrlHead = pkt.Next;
+                ReturnPacketBufferOnly(pkt);
+                if (_nodePool.Count < MaxNodePool)
+                    _nodePool.Push(pkt);
+            }
+            _ctrlTail = null;
+            _ctrlCount = 0;
+
             for (int i = 0; i < BucketCount; i++)
             {
                 FlowBucket bucket = _buckets[i];

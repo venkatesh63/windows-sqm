@@ -60,7 +60,7 @@ internal sealed class MainForm : Form
             "WindowsSQM",
             "settings.json");
 
-        Text = "WindowsSQM — FQ-CoDel Traffic Shaper";
+        Text = "WindowsSQM — FQ-CoDel + ACK Priority Shaper";
         ClientSize = new Size(860, 620);
         MinimumSize = new Size(860, 620);
         MaximumSize = new Size(860, 620);
@@ -82,7 +82,7 @@ internal sealed class MainForm : Form
         };
         var lblSubtitle = new Label
         {
-            Text = "Zero-Lag FQ-CoDel + Token Bucket Bufferbloat Control",
+            Text = "Zero-Lag FQ-CoDel + ACK/Control Priority Bufferbloat Control",
             Font = new Font("Segoe UI", 9f),
             ForeColor = TextMuted,
             Location = new Point(24, 48),
@@ -140,7 +140,7 @@ internal sealed class MainForm : Form
 
         var lblCfgHeader = new Label
         {
-            Text = "SHAPER CONFIGURATION  (Set to ~90–95% of your real line speed to eliminate bufferbloat)",
+            Text = "SHAPER CONFIGURATION  (For A+ grade: set Download to ~85–90% and Upload to ~90–95% of real line speed)",
             Font = new Font("Segoe UI Semibold", 8.5f, FontStyle.Bold),
             ForeColor = TextMuted,
             Location = new Point(16, 14),
@@ -148,9 +148,9 @@ internal sealed class MainForm : Form
         };
         cfgCard.Controls.Add(lblCfgHeader);
 
-        _numDlMbps = CreateNumericField(cfgCard, "Download Limit (Mbps)", 90m, 0.5m, 10000m, 1, 16, 42, 172);
-        _numUlMbps = CreateNumericField(cfgCard, "Upload Limit (Mbps)", 45m, 0.5m, 10000m, 1, 204, 42, 172);
-        _numTargetMs = CreateNumericField(cfgCard, "CoDel Target (ms)", 5.0m, 1.0m, 30.0m, 1, 392, 42, 150);
+        _numDlMbps = CreateNumericField(cfgCard, "Download Limit (Mbps)", 115m, 0.5m, 10000m, 1, 16, 42, 172);
+        _numUlMbps = CreateNumericField(cfgCard, "Upload Limit (Mbps)", 158m, 0.5m, 10000m, 1, 204, 42, 172);
+        _numTargetMs = CreateNumericField(cfgCard, "CoDel Target (ms)", 3.0m, 1.0m, 30.0m, 1, 392, 42, 150);
 
         var lblOh = new Label
         {
@@ -192,21 +192,21 @@ internal sealed class MainForm : Form
             Location = new Point(18, 152),
             AutoSize = true
         };
-        var btnGaming = CreateStyledButton("Gaming (3ms)", Color.FromArgb(51, 65, 85), new Point(82, 144), new Size(126, 34));
+        var btnGaming = CreateStyledButton("A+ Gaming (3ms)", Color.FromArgb(51, 65, 85), new Point(78, 144), new Size(134, 34));
         btnGaming.Click += (_, _) => ApplyPreset(3.0m, true);
 
-        var btnBalanced = CreateStyledButton("Balanced (5ms)", Color.FromArgb(51, 65, 85), new Point(218, 144), new Size(134, 34));
+        var btnBalanced = CreateStyledButton("Balanced (5ms)", Color.FromArgb(51, 65, 85), new Point(220, 144), new Size(126, 34));
         btnBalanced.Click += (_, _) => ApplyPreset(5.0m, true);
 
-        var btnCalls = CreateStyledButton("Calls / Stream (4ms)", Color.FromArgb(51, 65, 85), new Point(362, 144), new Size(154, 34));
-        btnCalls.Click += (_, _) => ApplyPreset(4.0m, true);
+        var btnAutoCalc = CreateStyledButton("A+ Calc (85%/92%)", Color.FromArgb(51, 65, 85), new Point(354, 144), new Size(146, 34));
+        btnAutoCalc.Click += (_, _) => ShowAPlusCalculator();
 
         _btnApplyLive = CreateStyledButton("Apply Live", AccentBlue, new Point(658, 144), new Size(140, 34));
         _btnApplyLive.ForeColor = Color.FromArgb(15, 23, 42);
         _btnApplyLive.Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold);
         _btnApplyLive.Click += (_, _) => ApplyLiveSettings();
 
-        cfgCard.Controls.AddRange(new Control[] { lblPresets, btnGaming, btnBalanced, btnCalls, _btnApplyLive });
+        cfgCard.Controls.AddRange(new Control[] { lblPresets, btnGaming, btnBalanced, btnAutoCalc, _btnApplyLive });
 
         _lblFooter = new Label
         {
@@ -238,6 +238,51 @@ internal sealed class MainForm : Form
 
         LoadSettings();
         UpdateStartupDiagnostics();
+    }
+
+    private void ShowAPlusCalculator()
+    {
+        using var dlg = new Form
+        {
+            Text = "A+ Speed Calculator",
+            ClientSize = new Size(340, 195),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = BgWindow,
+            ForeColor = TextPrimary,
+            Font = new Font("Segoe UI", 9.5f)
+        };
+
+        var lblInfo = new Label
+        {
+            Text = "Enter your unshaped Waveform speed test results:",
+            Location = new Point(16, 14),
+            AutoSize = true,
+            ForeColor = TextMuted
+        };
+        var numRawDl = CreateNumericField(dlg, "Unshaped Download (Mbps)", 135m, 1m, 10000m, 1, 16, 46, 145);
+        var numRawUl = CreateNumericField(dlg, "Unshaped Upload (Mbps)", 175m, 1m, 10000m, 1, 176, 46, 145);
+
+        var btnOk = CreateStyledButton("Set A+ Limits", AccentGreen, new Point(16, 142), new Size(305, 36));
+        btnOk.Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold);
+        btnOk.Click += (_, _) =>
+        {
+            _numDlMbps.Value = Math.Round(numRawDl.Value * 0.85m, 1);
+            _numUlMbps.Value = Math.Round(numRawUl.Value * 0.92m, 1);
+            _numTargetMs.Value = 3.0m;
+            _chkEcn.Checked = true;
+            _chkBypassLan.Checked = true;
+            dlg.DialogResult = DialogResult.OK;
+            dlg.Close();
+        };
+
+        dlg.Controls.AddRange(new Control[] { lblInfo, btnOk });
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            ApplyLiveSettings();
+        }
     }
 
     private (Label primary, Label secondary) AddMetricCard(
@@ -363,7 +408,7 @@ internal sealed class MainForm : Form
             _peakUlMbps = 0;
             if (_engine.Start(BuildConfig(), out string error))
             {
-                SetUiState(true, $"Active — FQ-CoDel shaping at {_numDlMbps.Value:F1} Mbps down / {_numUlMbps.Value:F1} Mbps up.");
+                SetUiState(true, $"Active — FQ-CoDel + ACK Priority shaping at {_numDlMbps.Value:F1} Mbps down / {_numUlMbps.Value:F1} Mbps up.");
             }
             else
             {
@@ -431,7 +476,7 @@ internal sealed class MainForm : Form
         {
             _graph.PushSample(t.DownloadMbps, t.UploadMbps);
             _lblFooter.ForeColor = TextMuted;
-            _lblFooter.Text = $"Driver: WinDivert 2.2 (x64)   |   LAN Bypassed: {t.LanBypassedPackets:N0} pkts   |   Live tuning enabled";
+            _lblFooter.Text = $"Driver: WinDivert 2.2 (x64)   |   LAN Bypassed: {t.LanBypassedPackets:N0} pkts   |   ACK Priority: ON";
         }
         else
         {
@@ -454,7 +499,7 @@ internal sealed class MainForm : Form
         else
         {
             _lblFooter.ForeColor = TextMuted;
-            _lblFooter.Text = "Ready — WinDivert x64 driver detected. Configure limits and click Start SQM.";
+            _lblFooter.Text = "Ready — Set Download to ~85% and Upload to ~92% of your line speed, then click Start SQM.";
         }
     }
 
